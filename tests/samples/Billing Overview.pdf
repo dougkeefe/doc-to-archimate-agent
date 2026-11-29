@@ -1,0 +1,88 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R 7 0 R 9 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Length 229 >>
+stream
+BT /F1 11 Tf 15 TL 72 720 Td
+(Billing Overview) Tj
+T* () Tj
+T* (Billing Service serves the Invoice Customer business process.) Tj
+T* (Billing Service runs on the Billing Cluster node.) Tj
+T* (Invoices are produced nightly.) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>
+endobj
+6 0 obj
+<< /Length 469 >>
+stream
+BT /F1 11 Tf 15 TL 72 720 Td
+(Hosting) Tj
+ET
+0.5 w
+72 668 180 22 re S
+BT /F1 10 Tf 15 TL 78 675 Td
+(System) Tj
+ET
+252 668 180 22 re S
+BT /F1 10 Tf 15 TL 258 675 Td
+(Hosted on) Tj
+ET
+72 646 180 22 re S
+BT /F1 10 Tf 15 TL 78 653 Td
+(Billing Service) Tj
+ET
+252 646 180 22 re S
+BT /F1 10 Tf 15 TL 258 653 Td
+(Billing Cluster) Tj
+ET
+72 624 180 22 re S
+BT /F1 10 Tf 15 TL 78 631 Td
+(Order Service) Tj
+ET
+252 624 180 22 re S
+BT /F1 10 Tf 15 TL 258 631 Td
+(Order Cluster) Tj
+ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 6 0 R >>
+endobj
+8 0 obj
+<< /Length 0 >>
+stream
+
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 8 0 R >>
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000133 00000 n 
+0000000230 00000 n 
+0000000510 00000 n 
+0000000636 00000 n 
+0000001156 00000 n 
+0000001282 00000 n 
+0000001331 00000 n 
+trailer
+<< /Size 10 /Root 1 0 R >>
+startxref
+1457
+%%EOF
