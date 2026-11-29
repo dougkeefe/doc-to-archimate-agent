@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 
 class ConfigError(Exception):
@@ -54,6 +56,8 @@ def _parse_number(name: str, raw: str, cast, minimum, maximum=None):
         value = cast(raw)
     except ValueError:
         raise ConfigError(f"{name} must be a number, got {raw!r}") from None
+    if not math.isfinite(value):
+        raise ConfigError(f"{name} must be a finite number, got {raw!r}")
     if value < minimum or (maximum is not None and value > maximum):
         bound = f"between {minimum} and {maximum}" if maximum is not None else f"at least {minimum}"
         raise ConfigError(f"{name} must be {bound}, got {raw!r}")
@@ -78,7 +82,14 @@ def load_config(env: Mapping[str, str] | None = None, *, require_llm: bool = Tru
                 + ". Example: export LLM_BASE_URL=http://localhost:11434/v1 LLM_MODEL=llama3.1:70b"
             )
         if not base_url.startswith(("http://", "https://")):
-            raise ConfigError(f"LLM_BASE_URL must start with http:// or https://, got {base_url!r}")
+            raise ConfigError(f"LLM_BASE_URL must start with http:// or https://, got {redact_url(base_url)!r}")
+        try:
+            parts = urlsplit(base_url)
+            parts.port  # raises ValueError for a non-numeric or out-of-range port
+        except ValueError as e:
+            raise ConfigError(f"LLM_BASE_URL is not a valid URL ({e})") from None
+        if not parts.hostname:
+            raise ConfigError("LLM_BASE_URL has no host name")
 
     kwargs = {}
     if raw := _get(env, "LLM_TEMPERATURE"):
@@ -91,3 +102,15 @@ def load_config(env: Mapping[str, str] | None = None, *, require_llm: bool = Tru
         kwargs["chunk_chars"] = _parse_number("CHUNK_CHARS", raw, int, 500)
 
     return Config(base_url=base_url, model=model, api_key=_get(env, "LLM_API_KEY"), **kwargs)
+
+
+def redact_url(url: str) -> str:
+    """Drop any user:password@ and query string from a URL before logging or writing it."""
+    try:
+        parts = urlsplit(url)
+        netloc = parts.hostname or ""
+        if parts.port:
+            netloc += f":{parts.port}"
+    except ValueError:
+        return "<invalid URL>"
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))

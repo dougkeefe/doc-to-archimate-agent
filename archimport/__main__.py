@@ -9,11 +9,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping
-from urllib.parse import urlsplit, urlunsplit
 
 from . import __version__, llm
 from .chunk import chunk_blocks
-from .config import ConfigError, load_config
+from .config import ConfigError, load_config, redact_url
 from .extract import PROMPT_VERSION, ExtractError, Extractor
 from .load_docx import load_docx
 from .load_pdf import load_pdf
@@ -82,14 +81,6 @@ def discover(inputs: list[str]) -> list[tuple[Path, str]]:
     return sorted(docs, key=lambda d: d[1])
 
 
-def _safe_url(url: str) -> str:
-    parts = urlsplit(url)
-    netloc = parts.hostname or ""
-    if parts.port:
-        netloc += f":{parts.port}"
-    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
-
-
 def _print_plan(loaded: list[tuple[LoadedDoc, list[Chunk]]], file_records: list[dict]) -> None:
     out = sys.stdout
     for doc, chunks in loaded:
@@ -136,11 +127,16 @@ def run(args: argparse.Namespace, env: Mapping[str, str] | None = None) -> int:
             continue
         chunks = chunk_blocks(doc, cfg.chunk_chars)
         record.update(chunks=len(chunks), skipped_pages=doc.skipped_pages, blocks=len(doc.blocks))
+        if not chunks:
+            log.error("%s: no extractable text", name)
+            record.update(status="failed", error="no extractable text")
         loaded.append((doc, chunks))
 
     if args.dry_run:
         _print_plan(loaded, file_records)
-        return EXIT_OK if loaded else EXIT_NOTHING
+        if not any(chunks for _, chunks in loaded):
+            return EXIT_NOTHING
+        return EXIT_PARTIAL if any(r["status"] == "failed" for r in file_records) else EXIT_OK
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -169,15 +165,17 @@ def run(args: argparse.Namespace, env: Mapping[str, str] | None = None) -> int:
             continue
         try:
             raw = extractor.extract(chunk)
-        except ExtractError as e:
-            log.error("%s failed: %s", label, e)
-            failures.append(ChunkFailure(chunk.file, chunk.index, chunk.locations, str(e)))
+            elements, relationships, dropped = validate_chunk(raw, chunk)
+        except Exception as e:  # one bad chunk (or reply) must not stop the run
+            error = str(e) if isinstance(e, ExtractError) else f"unexpected error: {type(e).__name__}: {e}"
+            log.error("%s failed: %s", label, error)
+            failures.append(ChunkFailure(chunk.file, chunk.index, chunk.locations, error))
             records_by_name[chunk.file]["failed_chunks"] += 1
-            unreachable_streak = unreachable_streak + 1 if e.unreachable else 0
+            unreachable = isinstance(e, ExtractError) and e.unreachable
+            unreachable_streak = unreachable_streak + 1 if unreachable else 0
             continue
         unreachable_streak = 0
         ok_chunks += 1
-        elements, relationships, dropped = validate_chunk(raw, chunk)
         log.info("%s: %d elements, %d relationships, %d removed", label, len(elements), len(relationships), len(dropped))
         chunk_results.append((elements, relationships))
         removed.extend(dropped)
@@ -215,7 +213,7 @@ def run(args: argparse.Namespace, env: Mapping[str, str] | None = None) -> int:
         "tool_version": __version__,
         "model_name": args.model_name,
         "llm_model": cfg.model,
-        "llm_base_url": _safe_url(cfg.base_url),
+        "llm_base_url": redact_url(cfg.base_url),
         "prompt_version": PROMPT_VERSION,
         "chunk_chars": cfg.chunk_chars,
         "started_at": started_at.isoformat(timespec="seconds"),

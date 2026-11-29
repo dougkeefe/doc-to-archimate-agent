@@ -11,12 +11,16 @@ from .records import Block, LoadedDoc, LoadError
 
 PREAMBLE = "(preamble)"
 _HEADING = re.compile(r"^heading\s+(\d)$", re.IGNORECASE)
+_MAX_STYLE_DEPTH = 10  # guards against circular "based on" chains in styles.xml
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
 def heading_level(paragraph) -> int | None:
     """Return the heading level (1-9) of a paragraph, or None if it isn't a heading."""
     style = paragraph.style
-    while style is not None:  # custom styles based on "Heading N" count as headings
+    for _ in range(_MAX_STYLE_DEPTH):  # custom styles based on "Heading N" count as headings
+        if style is None:
+            break
         m = _HEADING.match((style.name or "").strip())
         if m:
             return int(m.group(1))
@@ -24,14 +28,31 @@ def heading_level(paragraph) -> int | None:
     return None
 
 
+def iter_block_items(element, parent):
+    """Yield Paragraph and Table objects in document order, including content inside
+    content controls (w:sdt), which python-docx's iter_inner_content() skips."""
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    for child in element.iterchildren():
+        if child.tag == f"{_W}p":
+            yield Paragraph(child, parent)
+        elif child.tag == f"{_W}tbl":
+            yield Table(child, parent)
+        elif child.tag == f"{_W}sdt":
+            content = child.find(f"{_W}sdtContent")
+            if content is not None:
+                yield from iter_block_items(content, parent)
+
+
 def _table_rows(table) -> list[list[str]]:
     rows = []
     for row in table.rows:
         cells, seen = [], set()
         for cell in row.cells:  # merged cells repeat; keep each underlying cell once
-            if id(cell._tc) in seen:
+            if cell._tc in seen:  # holding the elements keeps identity stable
                 continue
-            seen.add(id(cell._tc))
+            seen.add(cell._tc)
             cells.append(cell.text)
         rows.append(cells)
     return rows
@@ -50,6 +71,20 @@ def load_docx(path: str | Path, name: str | None = None) -> LoadedDoc:
     except Exception as e:  # zipfile.BadZipFile, KeyError, lxml errors, ...
         raise LoadError(f"cannot parse Word document: {type(e).__name__}: {e}") from e
 
+    try:
+        blocks = _blocks(document)
+    except Exception as e:  # malformed tables, odd XML: fail this document only
+        raise LoadError(f"cannot read Word document content: {type(e).__name__}: {e}") from e
+
+    return LoadedDoc(
+        path=str(path),
+        name=name or path.name,
+        sha=hashlib.sha256(data).hexdigest(),
+        blocks=blocks,
+    )
+
+
+def _blocks(document) -> list[Block]:
     blocks: list[Block] = []
     stack: list[tuple[int, str]] = []  # (level, heading text)
     pending: list[str] = []
@@ -63,7 +98,7 @@ def load_docx(path: str | Path, name: str | None = None) -> LoadedDoc:
             blocks.append(Block("\n".join(pending), path_str(), "text"))
             pending.clear()
 
-    for item in document.iter_inner_content():
+    for item in iter_block_items(document.element.body, document._body):
         if item.__class__.__name__ == "Table":
             flush()
             rendered = table_rows_to_text(_table_rows(item))
@@ -85,10 +120,4 @@ def load_docx(path: str | Path, name: str | None = None) -> LoadedDoc:
             stack.pop()
         stack.append((level, re.sub(r"\s+", " ", text)))
     flush()
-
-    return LoadedDoc(
-        path=str(path),
-        name=name or path.name,
-        sha=hashlib.sha256(data).hexdigest(),
-        blocks=blocks,
-    )
+    return blocks

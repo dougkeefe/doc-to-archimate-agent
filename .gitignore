@@ -5,3 +5,4 @@ __pycache__/
 .DS_Store
 /out/
 .cache/
+.candid/last-review.json

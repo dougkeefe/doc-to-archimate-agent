@@ -143,15 +143,19 @@ def _build_claim(kind: str, item: dict, chunk: Chunk, ctx: _ChunkText) -> Claim:
         claim.confidence = min(1.0, max(0.0, claim.confidence))
         claim.reasons.append("confidence_clamped")
 
+    # Decided on the model's own answer, before validation downgrades anything: a claim the
+    # model itself called inferred must come with the model's rationale.
+    model_inferred_without_rationale = claim.prov.basis == "inferred" and not claim.prov.rationale
+
     # Excerpt found
     found_at = ctx.find(claim.prov.excerpt)
     if found_at is None:
         claim.status = DOWNGRADED
         claim.reasons.append("excerpt_not_found")
+        if claim.prov.basis == "extracted":  # downgraded by us, so we supply the rationale
+            claim.prov.rationale = SYSTEM_RATIONALE
         claim.prov.basis = "inferred"
         claim.confidence = min(claim.confidence, DOWNGRADE_CONFIDENCE_CAP)
-        if not claim.prov.rationale:
-            claim.prov.rationale = SYSTEM_RATIONALE
 
     # Known location
     known = ctx.known(claim.prov.location)
@@ -162,7 +166,7 @@ def _build_claim(kind: str, item: dict, chunk: Chunk, ctx: _ChunkText) -> Claim:
         claim.prov.location = known
 
     # Inferred has rationale
-    if claim.prov.basis == "inferred" and not claim.prov.rationale:
+    if model_inferred_without_rationale:
         claim.status = REMOVED
         claim.reasons.append("no_rationale")
         return claim
@@ -228,7 +232,8 @@ def validate_chunk(raw: dict, chunk: Chunk) -> tuple[list[Claim], list[Claim], l
 
 
 def validate_model(model: Model, rules) -> list[Claim]:
-    """Remove relationships whose triple isn't permitted (or whose endpoints vanished)."""
+    """Remove relationships whose triple isn't permitted, whose endpoints vanished, or that
+    became a loop on one element only because merging folded two endpoints together."""
     removed: list[Claim] = []
     for rel_id in sorted(model.relationships):
         rel = model.relationships[rel_id]
@@ -236,6 +241,8 @@ def validate_model(model: Model, rules) -> list[Claim]:
         tgt = model.elements.get(rel.target_id)
         if src is None or tgt is None:
             reason = "dangling_relationship"
+        elif rel.source_id == rel.target_id and any(c.source_ref != c.target_ref for c in rel.claims):
+            reason = "self_relationship_after_merge"
         elif not is_permitted(rules, src.type, rel.type, tgt.type):
             reason = "relationship_not_permitted"
         else:

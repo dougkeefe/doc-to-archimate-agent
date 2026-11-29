@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 from pathlib import Path
@@ -52,7 +53,12 @@ _FENCE = re.compile(r"^\s*```[a-zA-Z]*\s*\n?(.*?)\n?```\s*$", re.DOTALL)
 
 
 def _is_number(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(float(v))  # rejects NaN/Infinity and ints too large for a float
+    except OverflowError:
+        return False
 
 
 def _ref(v):
@@ -126,6 +132,12 @@ def parse_reply(text: str) -> dict:
         data = json.loads(body)
     except json.JSONDecodeError as e:
         raise ShapeError(f"invalid JSON: {e}") from None
+    # JSON may encode lone surrogates ("\ud83d", e.g. a reply cut mid-emoji); they cannot be
+    # written as UTF-8 later, so replace them now.
+    as_text = json.dumps(data, ensure_ascii=False)
+    clean = as_text.encode("utf-8", "replace").decode("utf-8")
+    if clean != as_text:
+        data = json.loads(clean)
     return check_shape(data)
 
 

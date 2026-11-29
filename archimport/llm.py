@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .config import Config
+from .config import Config, redact_url
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +28,16 @@ class LLMError(Exception):
         self.unreachable = unreachable
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: they would resend the Authorization header to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # urllib then raises HTTPError with the 3xx status
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
 def _post(url: str, payload: dict, cfg: Config) -> tuple[int, str]:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if cfg.api_key:
@@ -35,7 +45,7 @@ def _post(url: str, payload: dict, cfg: Config) -> tuple[int, str]:
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
     stats["requests"] += 1
     try:
-        with urllib.request.urlopen(req, timeout=cfg.timeout_s) as resp:
+        with _opener.open(req, timeout=cfg.timeout_s) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", errors="replace")
@@ -56,12 +66,14 @@ def chat(messages: list[dict], cfg: Config) -> str:
             status, text = _post(url, body, cfg)
         except (OSError, http.client.HTTPException) as e:  # URLError, timeouts, resets
             reason = getattr(e, "reason", e)
+            timed_out = isinstance(reason, TimeoutError)  # slow server: up, just not answering in time
             attempts_left -= 1
             if attempts_left > 0:
                 log.warning("LLM request failed (%s); retrying once", reason)
                 time.sleep(2)
                 continue
-            raise LLMError(f"cannot reach LLM endpoint {url}: {reason}", unreachable=True) from None
+            what = "timed out waiting for" if timed_out else "cannot reach"
+            raise LLMError(f"{what} LLM endpoint {redact_url(url)}: {reason}", unreachable=not timed_out) from None
 
         if status == 400 and use_json_mode and "response_format" in text:
             log.warning("LLM server does not support response_format; continuing without JSON mode")
@@ -74,6 +86,9 @@ def chat(messages: list[dict], cfg: Config) -> str:
                 log.warning("LLM server returned HTTP %d; retrying once", status)
                 time.sleep(5 if status == 429 else 2)
                 continue
+        if 300 <= status < 400:
+            raise LLMError(f"LLM server returned a redirect (HTTP {status}); redirects are not followed. "
+                           "Check LLM_BASE_URL.")
         if status != 200:
             raise LLMError(f"LLM server returned HTTP {status}: {text[:300]}")
 
