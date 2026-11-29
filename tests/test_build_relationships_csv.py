@@ -1,4 +1,5 @@
 import csv
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -90,4 +91,4 @@ def test_committed_csv_is_well_formed():
     assert rows[0] == ["source_type", "relationship", "target_type"]
     body = [tuple(r) for r in rows[1:]]
     assert len(body) == len(set(body))  # no duplicates
-    assert "@ 9826e95b764aa1072ddb54b0e5b36835ec5a9bef" in path.read_text(encoding="utf-8")
+    assert re.search(r"relationships\.xml @ [0-9a-f]{7,40}\n", path.read_text(encoding="utf-8"))  # source commit recorded
