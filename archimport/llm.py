@@ -45,11 +45,16 @@ _sleep = time.sleep  # tests replace this
 
 
 class LLMError(Exception):
-    """The model endpoint failed. ``unreachable`` is True for connection-level failures."""
+    """The model endpoint failed.
 
-    def __init__(self, message: str, *, unreachable: bool = False):
+    ``unreachable`` is True for connection-level failures; ``truncated`` when the reply was cut
+    off at the output limit (the caller can retry with less input).
+    """
+
+    def __init__(self, message: str, *, unreachable: bool = False, truncated: bool = False):
         super().__init__(message)
         self.unreachable = unreachable
+        self.truncated = truncated
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -77,8 +82,11 @@ def _mark_unsupported(cfg: Config, param: str) -> None:
         _UNSUPPORTED.add((cfg.base_url, cfg.model, param))
 
 
-def _post(url: str, payload: dict, headers: dict, cfg: Config) -> tuple[int, dict, str]:
-    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+def _post(url: str, payload: dict | None, headers: dict, cfg: Config) -> tuple[int, dict, str]:
+    """POST ``payload`` as JSON (GET when it is None). The timeout applies to every socket read,
+    so a streamed reply may take as long as it needs while bytes keep arriving."""
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data, headers=headers, method="GET" if payload is None else "POST")
     _count("requests")
     try:
         with _opener.open(req, timeout=cfg.timeout_s) as resp:
@@ -119,8 +127,8 @@ def _error_text(text: str) -> str:
     return text[:300]
 
 
-def _send(url: str, body: dict, headers: dict, cfg: Config) -> tuple[int, str]:
-    """POST with retries for transient failures. Returns (status, text) for anything else."""
+def _send(url: str, body: dict | None, headers: dict, cfg: Config) -> tuple[int, str]:
+    """POST (GET when body is None) with retries for transient failures. Returns (status, text) for anything else."""
     connect_retries = 1  # an unreachable (often local) server should be detected quickly
     retries = 0
     while True:
@@ -172,14 +180,70 @@ def chat(messages: list[dict], cfg: Config) -> str:
 # ---------------------------------------------------------------- OpenAI / OpenAI-compatible
 
 
+def _is_json(text: str) -> bool:
+    return text.lstrip().startswith("{")
+
+
+def _sse_data(text: str) -> list[str]:
+    """The ``data:`` payload of each server-sent event, in order."""
+    events: list[str] = []
+    lines: list[str] = []
+    for line in text.splitlines() + [""]:
+        if not line:
+            if lines:
+                events.append("\n".join(lines))
+                lines = []
+        elif line.startswith("data:"):
+            lines.append(line[5:].removeprefix(" "))
+    return events
+
+
+def list_models(cfg: Config) -> list[str]:
+    """Model ids an OpenAI-compatible server offers (GET /models)."""
+    headers = {"Accept": "application/json"}
+    if cfg.api_key:
+        headers["Authorization"] = f"Bearer {cfg.api_key}"
+    status, text = _send(f"{cfg.base_url}/models", None, headers, cfg)
+    if status != 200:
+        raise _http_error(status, text)
+    try:
+        return sorted({m["id"] for m in json.loads(text)["data"] if isinstance(m.get("id"), str)})
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise LLMError(f"unexpected response from LLM server: {text[:300]}") from None
+
+
+def _openai_stream_to_completion(text: str) -> str:
+    """Rebuild a non-streamed chat completion from a streamed one."""
+    parts: list[str] = []
+    finish = None
+    for data in _sse_data(text):
+        if data == "[DONE]":
+            break
+        try:
+            event = json.loads(data)
+        except ValueError:
+            raise LLMError(f"unexpected streamed response from LLM server: {data[:300]}") from None
+        if isinstance(event, dict) and event.get("error"):
+            raise LLMError(f"LLM server error during the reply: {_error_text(data)}")
+        for choice in (event.get("choices") or []) if isinstance(event, dict) else []:
+            delta = choice.get("delta") or {}
+            if isinstance(delta.get("content"), str):
+                parts.append(delta["content"])
+            finish = choice.get("finish_reason") or finish
+    return json.dumps({"choices": [{"message": {"content": "".join(parts)}, "finish_reason": finish}]})
+
+
 def _chat_openai(messages: list[dict], cfg: Config) -> str:
     url = f"{cfg.base_url}/chat/completions"
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if cfg.api_key:
         headers["Authorization"] = f"Bearer {cfg.api_key}"
 
+    stream = cfg.provider == "openai"  # long whole-document replies; local servers stay simple
     while True:
         body: dict = {"model": cfg.model, "messages": messages}
+        if stream:
+            body["stream"] = True
         # Optional parameters: dropped (and remembered) if the server rejects them. OpenAI's
         # reasoning models, for example, accept only the default temperature.
         if not _unsupported(cfg, "temperature"):
@@ -199,12 +263,16 @@ def _chat_openai(messages: list[dict], cfg: Config) -> str:
             continue
         if status != 200:
             raise _http_error(status, text)
+        if stream and not _is_json(text):  # a gateway may ignore "stream" and answer in one piece
+            text = _openai_stream_to_completion(text)
 
         try:
-            data = json.loads(text)
-            content = data["choices"][0]["message"]["content"]
+            choice = json.loads(text)["choices"][0]
+            content = choice["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError):
             raise LLMError(f"unexpected response from LLM server: {text[:300]}") from None
+        if choice.get("finish_reason") == "length":
+            raise LLMError("reply cut off at the model's output limit", truncated=True)
         if not isinstance(content, str):
             raise LLMError("LLM server returned no text content")
         return content
@@ -224,6 +292,7 @@ def _anthropic_request(messages: list[dict], cfg: Config) -> tuple[dict, dict]:
     body: dict = {
         "model": cfg.model,
         "max_tokens": cfg.max_tokens,
+        "stream": True,  # long whole-document replies; the timeout then bounds idle time only
         "messages": [{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "system"],
         # The system prompt is the same for every chunk, so cache it.
         "cache_control": {"type": "ephemeral"},
@@ -253,7 +322,7 @@ def _anthropic_text(text: str, cfg: Config) -> str:
         category = details.get("category") if isinstance(details, dict) else None
         raise LLMError(f"the model declined this chunk (refusal{f': {category}' if category else ''})")
     if stop == "max_tokens":
-        raise LLMError(f"reply cut off at LLM_MAX_TOKENS={cfg.max_tokens}; raise LLM_MAX_TOKENS or lower CHUNK_CHARS")
+        raise LLMError(f"reply cut off at LLM_MAX_TOKENS={cfg.max_tokens}", truncated=True)
 
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     if any(isinstance(i, dict) and i.get("type") == "fallback_message" for i in usage.get("iterations") or []):
@@ -263,6 +332,36 @@ def _anthropic_text(text: str, cfg: Config) -> str:
     if not parts or not all(isinstance(p, str) for p in parts):
         raise LLMError("LLM server returned no text content")
     return "".join(parts)
+
+
+def _anthropic_stream_to_message(text: str) -> str:
+    """Rebuild a non-streamed Messages response from the streamed events."""
+    message: dict = {"content": [], "stop_reason": None, "usage": {}}
+    parts: list[str] = []
+    for data in _sse_data(text):
+        try:
+            event = json.loads(data)
+        except ValueError:
+            raise LLMError(f"unexpected streamed response from LLM server: {data[:300]}") from None
+        kind = event.get("type") if isinstance(event, dict) else None
+        if kind == "error":
+            raise LLMError(f"LLM server error during the reply: {_error_text(data)}")
+        if kind == "message_start" and isinstance(event.get("message"), dict):
+            message["model"] = event["message"].get("model")
+            message["usage"].update(event["message"].get("usage") or {})
+        elif kind == "content_block_delta":
+            delta = event.get("delta") or {}
+            if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                parts.append(delta["text"])
+        elif kind == "message_delta":
+            delta = event.get("delta") or {}
+            message["stop_reason"] = delta.get("stop_reason", message["stop_reason"])
+            if delta.get("stop_details"):
+                message["stop_details"] = delta["stop_details"]
+            message["usage"].update(event.get("usage") or {})
+    if parts:
+        message["content"].append({"type": "text", "text": "".join(parts)})
+    return json.dumps(message)
 
 
 def _chat_anthropic(messages: list[dict], cfg: Config) -> str:
@@ -281,4 +380,4 @@ def _chat_anthropic(messages: list[dict], cfg: Config) -> str:
             continue
         if status != 200:
             raise _http_error(status, text)
-        return _anthropic_text(text, cfg)
+        return _anthropic_text(text if _is_json(text) else _anthropic_stream_to_message(text), cfg)

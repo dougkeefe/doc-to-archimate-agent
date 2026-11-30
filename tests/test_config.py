@@ -25,9 +25,9 @@ def test_optional_values():
     assert (cfg.max_tokens, cfg.effort, cfg.concurrency, cfg.temperature_set) == (4000, "high", 8, True)
 
 
-def test_missing_model_for_local_server():
-    with pytest.raises(ConfigError, match="LLM_MODEL"):
-        load_config({"LLM_BASE_URL": "http://localhost:11434/v1"})
+def test_local_server_model_may_be_left_out():
+    # the CLI then asks the server for its model (llm.list_models)
+    assert load_config({"LLM_BASE_URL": "http://localhost:11434/v1"}).model == ""
 
 
 def test_nothing_configured():
@@ -51,12 +51,26 @@ def test_anthropic_from_its_key():
     assert cfg.api_key == "sk-ant"
 
 
-def test_openai_from_its_key_needs_a_model():
-    with pytest.raises(ConfigError, match="LLM_MODEL"):
-        load_config({"OPENAI_API_KEY": "sk-oa"})
-    cfg = load_config({"OPENAI_API_KEY": "sk-oa", "LLM_MODEL": "some-model"})
+def test_openai_from_its_key():
+    cfg = load_config({"OPENAI_API_KEY": "sk-oa"})
     assert (cfg.provider, cfg.base_url, cfg.model, cfg.api_key) == (
-        "openai", "https://api.openai.com/v1", "some-model", "sk-oa")
+        "openai", "https://api.openai.com/v1", "gpt-6.1-sol", "sk-oa")
+    assert load_config({"OPENAI_API_KEY": "sk-oa", "LLM_MODEL": "some-model"}).model == "some-model"
+
+
+@pytest.mark.parametrize("env,expected", [
+    ({"ANTHROPIC_API_KEY": "k"}, (600_000, 4, 64_000)),
+    ({"OPENAI_API_KEY": "k"}, (600_000, 4, 64_000)),
+    ({"LLM_BASE_URL": "http://localhost:11434/v1"}, (12_000, 1, 16_000)),
+    ({"ANTHROPIC_API_KEY": "k", "CHUNK_CHARS": "9000", "LLM_CONCURRENCY": "2"}, (9000, 2, 64_000)),
+])
+def test_provider_dependent_defaults(env, expected):
+    cfg = load_config(env)
+    assert (cfg.chunk_chars, cfg.concurrency, cfg.max_tokens) == expected
+
+
+def test_dry_run_uses_the_providers_chunk_size():
+    assert load_config({"ANTHROPIC_API_KEY": "k"}, require_llm=False).chunk_chars == 600_000
 
 
 def test_anthropic_key_wins_over_openai_key_when_inferring():
@@ -108,17 +122,17 @@ def test_api_key_never_in_repr():
 
 
 def test_cli_missing_env_exits_1(tmp_path, capsys):
-    assert main(["tests/samples", "--out", str(tmp_path)], env={}) == 1
+    assert main(["tests/samples", "--home", str(tmp_path)], env={}) == 1
     err = capsys.readouterr().err
     assert "ANTHROPIC_API_KEY" in err and "OPENAI_API_KEY" in err and "LLM_BASE_URL" in err
 
 
 def test_cli_missing_input_exits_1(tmp_path):
-    assert main([str(tmp_path / "nope"), "--out", str(tmp_path)], env=BASE) == 1
+    assert main([str(tmp_path / "nope"), "--home", str(tmp_path)], env=BASE) == 1
 
 
 def test_cli_bad_aliases_file_exits_1(tmp_path):
-    assert main(["tests/samples", "--aliases", str(tmp_path / "nope.csv"), "--out", str(tmp_path)], env=BASE) == 1
+    assert main(["tests/samples", "--aliases", str(tmp_path / "nope.csv"), "--home", str(tmp_path)], env=BASE) == 1
 
 
 def test_discover_skips_hidden_and_lock_files(tmp_path):
@@ -128,7 +142,17 @@ def test_discover_skips_hidden_and_lock_files(tmp_path):
     (tmp_path / ".cache").mkdir()
     for name in ["a.docx", "sub/b.PDF", "~$a.docx", ".hidden.pdf", ".cache/c.pdf", "notes.txt"]:
         (tmp_path / name).write_bytes(b"")
-    assert [name for _, name in discover([str(tmp_path)])] == ["a.docx", "sub/b.PDF"]
+    assert [name for _, name in discover([str(tmp_path)])] == ["a.docx", "b.PDF"]
+
+
+def test_discover_names_documents_by_file_name_unless_they_clash(tmp_path):
+    from archimport.__main__ import discover
+
+    for name in ["x/design.docx", "y/design.docx", "y/other.pdf"]:
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_bytes(b"")
+    assert [n for _, n in discover([str(tmp_path)])] == ["other.pdf", "x/design.docx", "y/design.docx"]
+    assert [n for _, n in discover([str(tmp_path / "y" / "other.pdf")])] == ["other.pdf"]
 
 
 def test_discover_rejects_unsupported_file(tmp_path):

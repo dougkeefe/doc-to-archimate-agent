@@ -1,9 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "archimport"
 version = "0.1.0"
 description = "Import PDF and Word architecture documents into a proposed ArchiMate 3.2 model"
 requires-python = ">=3.11"
 dependencies = ["pdfplumber>=0.11", "python-docx>=1.1"]
+
+[project.scripts]
+archimport = "archimport.__main__:main"
+
+[tool.setuptools]
+packages = ["archimport", "archimport.prompts", "archimport.rules"]
+
+[tool.setuptools.package-data]
+"archimport.prompts" = ["*.txt"]
+"archimport.rules" = ["*.csv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

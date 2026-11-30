@@ -22,12 +22,12 @@ pytestmark = pytest.mark.live
     reason="no LLM configured (set ANTHROPIC_API_KEY, OPENAI_API_KEY + LLM_MODEL, or LLM_BASE_URL + LLM_MODEL)",
 )
 def test_live_samples(tmp_path):
-    code = main([str(SAMPLES), "--out", str(tmp_path), "--model-name", "Live test"])
+    code = main([str(SAMPLES), "Live test", "--home", str(tmp_path)])
     assert code in (0, 2)
-    etree.XMLSchema(etree.parse(str(XSD))).assertValid(etree.parse(str(tmp_path / "model.xml")))
-    totals = json.loads((tmp_path / "run.json").read_text())["totals"]
-    assert totals["chunks_ok"] > 0
+    etree.XMLSchema(etree.parse(str(XSD))).assertValid(etree.parse(str(tmp_path / "live-test.xml")))
+    totals = json.loads((tmp_path / ".live-test" / "run.json").read_text())["totals"]
+    assert totals["chunks"] > totals["chunks_failed"]
 
     # A rerun on unchanged documents hits the cache and makes no calls
-    assert main([str(SAMPLES), "--out", str(tmp_path), "--model-name", "Live test"]) == code
-    assert json.loads((tmp_path / "run.json").read_text())["totals"]["llm_calls"] == 0
+    assert main([str(SAMPLES), "Live test", "--home", str(tmp_path)]) == code
+    assert json.loads((tmp_path / ".live-test" / "run.json").read_text())["totals"]["llm_calls"] == 0

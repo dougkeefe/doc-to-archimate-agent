@@ -158,3 +158,35 @@ foundation model, with local servers kept as an option. Still stdlib HTTP only, 
   The unreachable-endpoint stop uses a shared counter and event.
 - **Tests**: the fake server also serves `/v1/messages`. New tests cover provider inference,
   the Anthropic request and reply handling, retries, and identical output at concurrency 1 and 4.
+
+## Addendum: `archimport <file> [name]`, incremental models, whole-document requests
+
+Running the tool used to need flags and environment variables, and every run wrote a fresh
+model. Now:
+
+- **CLI.** `archimport INPUT [NAME]` (a console script from `pip install -e .`; also
+  `python -m archimport` and `python archimport`). Options left: `--home`, `--aliases`
+  (default `<home>/aliases.csv`), `--dry-run`, `--no-cache`. `--out`, `--model-name` and
+  `--resume` are gone.
+- **`store.py`.** Models live in `./archimate`: `<slug>.xml`, `<slug>.review.csv`, and
+  `.<slug>/{ledger.json, run.json, cache/}`. If no name is given, the tool uses the only model,
+  or creates "Architecture" if there is none.
+- **Ledger.** Each document's validated claims are stored *before* merging. Every import:
+  1. replaces the entries of the imported documents;
+  2. rebuilds the model from all entries in sorted file-name order (`merge` and
+     `validate_model` are unchanged);
+  3. writes the model and review files.
+
+  A re-import with failures keeps the previous entry. Documents are identified by their bare
+  file name (`discover` falls back to relative paths only when names clash).
+- **Archi edits.** If the model file's sha256 differs from the one stored in the ledger, the
+  file is copied to `<slug>.edited-<timestamp>.xml` before it is rewritten.
+- **Defaults.**
+  - Hosted providers: `CHUNK_CHARS=600000` (whole document per request), `LLM_CONCURRENCY=4`,
+    `LLM_MAX_TOKENS=64000`.
+  - Local servers: `12000`, `1`, `16000`.
+  - OpenAI defaults to `gpt-6.1-sol`. A local server with no `LLM_MODEL` uses its only model
+    (`llm.list_models`, `GET /models`).
+- **Streaming.** Anthropic and OpenAI replies are streamed (SSE parsed over urllib), so long
+  whole-document replies aren't bound by a total timeout. A reply cut off at the output limit
+  (`LLMError.truncated`) makes `run()` re-chunk that document at half size, up to 3 times.

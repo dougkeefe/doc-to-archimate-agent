@@ -32,6 +32,7 @@ discover → load_pdf / load_docx → chunk → extract (→ llm) → validate_c
 | `load_pdf.py` | pdfplumber → `Block`s | `records` |
 | `load_docx.py` | python-docx → `Block`s | `records` (+ `load_pdf.table_rows_to_text`, see 1.3) |
 | `chunk.py` | `Block`s → `Chunk`s under `CHUNK_CHARS` | `records` |
+| `store.py` | model paths and name resolution, claims ledger, Archi-edit backups | `config`, `records` |
 | `llm.py` | `chat(messages, cfg) -> str` over urllib (Anthropic Messages or OpenAI chat) | `config` |
 | `extract.py` | prompt, parse, shape-check, retry, cache | `llm`, `config`, `records` |
 | `validate.py` | spec validation rules (both passes) | `records` |
@@ -63,12 +64,13 @@ Rules in the wrong pass either can't see the data they need or run before merge 
 
 **A9. No claim is ever dropped silently.** Any code path that discards an element or relationship must set `claim.status = REMOVED`, append a snake_case reason to `claim.reasons`, and return the claim in a `removed` list so it reaches `review.csv`. Downgrades set `DOWNGRADED`. Chunk-level failures become `ChunkFailure` rows (`status=chunk_failed`). (Spec: "never silently discarded".) `[observed 12/12 drop sites in validate.py]`
 
-**A10. Output is deterministic.** For identical inputs, `model.xml` must be byte-identical across runs:
+**A10. Output is deterministic.** For identical inputs, the model file must be byte-identical across runs **and across import orders**:
+- The model is always rebuilt from every ledger document in sorted display-name order (`__main__._rebuild`), never patched incrementally. Guarded by `tests/test_e2e.py::test_import_order_does_not_change_the_model`.
 - IDs only from `merge.element_id(type, norm)` / `merge.relationship_id(type, src_id, tgt_id)` (sha256, `id-` + 12 hex).
 - Elements and relationships written sorted by ID (`write_xml.build_tree`).
 - Documents processed in sorted display-name order (`__main__.discover`).
 - With `LLM_CONCURRENCY` > 1, replies are collected and validated in chunk order (`__main__._extract_all`), never in completion order. Guarded by `tests/test_e2e.py::test_concurrency_gives_identical_output`.
-- No timestamps, run IDs, or absolute paths in `model.xml` — those go in `run.json` only.
+- No timestamps, run IDs, or absolute paths in the model file — those go in `run.json` / the ledger only.
 - Merge "first wins" policies depend on that order; never iterate a `set` to choose a winner.
 Guarded by `tests/test_e2e.py::test_rerun_is_identical_and_uses_cache` and `tests/test_write_xml.py::test_output_is_byte_identical_for_the_same_model`. `[observed]`
 
@@ -78,7 +80,9 @@ Guarded by `tests/test_e2e.py::test_rerun_is_identical_and_uses_cache` and `test
 
 **A13. Exit codes live only in `archimport/__main__.py`** as `EXIT_OK, EXIT_CONFIG, EXIT_PARTIAL, EXIT_NOTHING = 0, 1, 2, 3`. Step modules raise exceptions; they never call `sys.exit`. `[observed 13/13]`
 
-**A14. Outputs are still written when a run partially fails.** `model.xml`, `review.csv` and `run.json` are written for exit codes 0, 2 and 3 so the reviewer can see what happened; only `--dry-run` and exit 1 write nothing. `[observed]`
+**A14. Outputs are still written when a run partially fails.** The model file, review CSV, ledger and `run.json` are written for exit codes 0, 2 and 3 so the reviewer can see what happened; only `--dry-run` and exit 1 write nothing. `[observed]`
+
+**A15. The ledger stores claims from before the merge.** `store.document_entry` must receive `store.snapshot(groups)` taken right after `validate_chunk`: `merge._absorb` sets `model_id` and appends `property_conflict:*` reasons, which would otherwise pile up on every rebuild. A document re-imported with failures keeps its previous entry (`__main__._update_ledger`). Guarded by `tests/test_store.py::test_snapshot_is_independent_of_later_merging` and `tests/test_e2e.py::test_failed_reimport_keeps_the_previous_import`.
 
 ### 1.3 Known architecture exceptions
 
@@ -102,7 +106,7 @@ No linter or formatter is configured (no ruff/black/flake8/mypy config in `pypro
 
 **N5. Records are dataclasses in `archimport/records.py`; immutable ones are frozen** (`Block`, `Chunk`, `Config` in `config.py`). Mutable records (`Claim`, `Element`, `Relationship`) are mutated only by `validate.py` and `merge.py`. Don't pass raw dicts between steps except the LLM reply (`dict` from `parse_reply`). `[observed]`
 
-**N6. Functions stay under 50 lines.** `[observed 85/88]` Known exceptions: `__main__.run` (153), `validate._build_claim` (62), `validate.validate_chunk` (53). Don't grow these further; extract helpers when touching them.
+**N6. Functions stay under 50 lines.** `[observed 85/88]` Known exceptions: `validate._build_claim` (62), `validate.validate_chunk` (53). Don't grow these further; extract helpers when touching them.
 
 **N7. Reason codes are snake_case string literals matching the spec's validation table**: `type_not_allowed`, `no_provenance`, `excerpt_not_found`, `location_corrected`, `no_rationale`, `dangling_relationship`, `relationship_not_permitted`. Extensions beyond the spec — `confidence_clamped`, `property_conflict:<key>`, `self_relationship_after_merge` — must be documented in `docs/implementation-plan.md` when added. `[observed 10/10]`
 
@@ -154,7 +158,7 @@ Anywhere else, catch the specific exceptions. Never use bare `except:` (it swall
 
 **E8. Log levels:** `info` = progress (per-chunk counts, final summary); `warning` = degraded but continuing (skipped page, retry, JSON-mode fallback); `error` = a document or chunk failed. `[observed]`
 
-**E9. `print` is reserved for CLI output** in `__main__.py`: the `--dry-run` plan and `--resume` summary on stdout, configuration errors on stderr. Step modules never print. `[observed 2/2 prints, both in __main__.py]`
+**E9. `print` is reserved for CLI output** in `__main__.py`: the `--dry-run` plan on stdout, configuration errors on stderr. Step modules never print. `[observed 2/2 prints, both in __main__.py]`
 
 **E10. Every failure is recorded in three places:** a log line, `run.json` (`files[].status/error`, `failed_chunks[]`), and `review.csv` (`chunk_failed` rows) when chunk-level. A failure visible only in logs is a bug. `[observed]`
 
@@ -164,7 +168,7 @@ Anywhere else, catch the specific exceptions. Never use bare `except:` (it swall
 
 **T1. Layout:** tests live in `tests/`, one file per module, `tests/test_<module>.py` (e.g. `test_validate.py`, `test_write_xml.py`), plus `test_e2e.py` (CLI end to end), `test_review_fixes.py` (regressions from review) and `test_live.py` (opt-in). `[observed 13/13 modules have a test file or e2e coverage]`
 
-**T2. Run with `.venv/bin/python -m pytest -q`** (Python 3.11 venv). `pyproject.toml` sets `pythonpath = ["."]`, `testpaths = ["tests"]` and `addopts = "-m 'not live'"`. Current baseline: 163 passed, 1 deselected.
+**T2. Run with `.venv/bin/python -m pytest -q`** (Python 3.11 venv). `pyproject.toml` sets `pythonpath = ["."]`, `testpaths = ["tests"]` and `addopts = "-m 'not live'"`. Current baseline: 203 passed, 1 deselected.
 
 **T3. The default suite never touches the network or a real model.** Use `tests/fakes.py::FakeLLM` (an in-process fake server for both the OpenAI chat and Anthropic Messages APIs) for HTTP-level tests, or inject a `ScriptedChat` callable into `Extractor` for extraction logic. Tests that need a real server are marked `@pytest.mark.live` and skip without `LLM_BASE_URL`/`LLM_MODEL`. `[observed]`
 
@@ -206,7 +210,7 @@ Both the documents and the model's replies are untrusted. A document can contain
 
 **S8. Bound loops over document structure.** Document-controlled recursion/iteration must have a limit: style inheritance is capped by `_MAX_STYLE_DEPTH` (circular `basedOn` chains hung the loader before). Apply the same to any future walk over document-defined graphs. `[observed 1/1]`
 
-**S9. Cache writes are atomic:** write `<key>.<pid>.<thread id>.tmp` (unique, since chunks may be stored in parallel) then `os.replace` (`Extractor._store`). Cache files live under `<out>/.cache/` and contain replies only — no config, no key. `[observed]`
+**S9. Cache and ledger writes are atomic** (`store.save_ledger` uses the same pattern): write `<key>.<pid>.<thread id>.tmp` (unique, since chunks may be stored in parallel) then `os.replace` (`Extractor._store`). Cache files live under `<out>/.cache/` and contain replies only — no config, no key. `[observed]`
 
 ### 5.3 ArchiMate domain rules
 

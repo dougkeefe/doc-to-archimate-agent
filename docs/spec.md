@@ -12,12 +12,14 @@ A local command-line tool that reads PDF and Word architecture documents and wri
 - Extracting ArchiMate elements and relationships from text and tables
 - Recording provenance for each claim: file, location (page, heading, or table), and a short supporting excerpt
 - Merging duplicates across documents
-- Writing one ArchiMate exchange XML file plus a review file
+- Building one named model up over several imports (each import adds documents; re-importing a document replaces its contribution)
+- Writing one ArchiMate exchange XML file per model plus a review file
 
 **Non-goals for this version**
 
 - Scanned or image-only PDFs (no OCR), legacy `.doc`, Visio, images inside documents
 - A review interface, approval workflow, or Git integration
+- Merging edits made to the model file in another tool (Archi) back into the model; such a file is backed up, not merged
 - Baseline, transition, and target states (a later version)
 - Calling any remote service other than the configured LLM endpoint
 
@@ -41,56 +43,62 @@ Python 3.11+, two third-party packages, no framework. The LLM is called over pla
 | --- | --- | --- | --- |
 | `LLM_BASE_URL` | `https://api.anthropic.com/v1` (override for a proxy) | `https://api.openai.com/v1` | required, e.g. `http://localhost:11434/v1` |
 | API key | `ANTHROPIC_API_KEY` or `LLM_API_KEY` (required) | `OPENAI_API_KEY` or `LLM_API_KEY` (required) | `LLM_API_KEY` (optional, e.g. for a gateway) |
-| `LLM_MODEL` | default `claude-sonnet-5-5` | required | required, e.g. `llama3.1:70b` |
+| `LLM_MODEL` | default `claude-sonnet-5-5` | default `gpt-6.1-sol` | default: the server's only model (from `GET /models`) |
+| `CHUNK_CHARS` | `600000` (whole document per request) | `600000` | `12000` |
+| `LLM_CONCURRENCY` | `4` | `4` | `1` |
+
+So one variable (a key or a base URL) is all a user sets. The other optional variables:
 
 | Optional variable | Default | Meaning |
 | --- | --- | --- |
-| `LLM_CONCURRENCY` | `1` | chunks sent at the same time (1 to 32); hosted APIs handle 4 to 8 well |
-| `LLM_TIMEOUT_S` | `300` | seconds to wait for one reply |
-| `LLM_MAX_TOKENS` | `16000` | reply size limit (Anthropic only, where it is required) |
+| `LLM_TIMEOUT_S` | `300` | seconds to wait; hosted replies are streamed, so this bounds silence, not total time |
+| `LLM_MAX_TOKENS` | `64000` | reply size limit (Anthropic only, where it is required) |
 | `LLM_EFFORT` | model default | `low`, `medium`, `high`, `xhigh` or `max` (Anthropic only) |
 | `LLM_TEMPERATURE` | `0` | OpenAI-style APIs only; dropped automatically if the model rejects it. Anthropic's current API doesn't accept it |
 | `LLM_JSON_MODE` | `true` | OpenAI-style APIs only: sends `response_format: json_object` when the server supports it |
-| `CHUNK_CHARS` | `12000` | size of each text chunk sent to the model |
+| `ARCHIMPORT_HOME` | `./archimate` | folder holding the models |
 
 The tool reads these at startup, fails fast with a clear message if a required one is missing, and never logs the API key. Rate limits (HTTP 429) and server errors (5xx, including Anthropic's 529) are retried up to four times, waiting as long as the server's `Retry-After` header says, or backing off exponentially when there is no header.
 
 ## Usage
 
-One command, pointed at a file or a folder:
+One command: a file (or folder) and the model to import it into.
 
 ```bash
-export ANTHROPIC_API_KEY=...            # Anthropic; model defaults to claude-sonnet-5-5
-# or: export OPENAI_API_KEY=... LLM_MODEL=<model id>
-# or: export LLM_BASE_URL=http://localhost:11434/v1 LLM_MODEL=llama3.1:70b   (local server)
+export ANTHROPIC_API_KEY=...            # or OPENAI_API_KEY=..., or LLM_BASE_URL=... for a local server
 
-python -m archimport ./docs --out ./out --model-name "Order-to-Cash"
+archimport "OTC Integration Architecture.docx" "Order-to-Cash"
+archimport "Billing Overview.pdf" "Order-to-Cash"       # adds to the same model
 ```
 
-| Option | Default | Meaning |
+| Argument / option | Default | Meaning |
 | --- | --- | --- |
-| `inputs` (positional) | required | One or more files or folders; folders are scanned for `.pdf` and `.docx` |
-| `--out` | `./out` | Output folder |
-| `--model-name` | `Imported model` | Name written into the exchange file |
-| `--aliases` | none | Optional CSV of name aliases ("CustMaster" = "Customer MDM") used when merging |
-| `--dry-run` | off | Load and chunk only; print the chunk plan without calling the LLM |
-| `--resume` | off | Skip chunks already in the cache (see Pipeline step 3) |
+| `input` (positional) | required | A `.pdf` or `.docx` file, or a folder scanned for them |
+| `name` (positional) | the only model in the home folder, else `Architecture` | The model to create or add to; its file is `<home>/<slug>.xml`. Several models and no name: exit `1` |
+| `--home` | `./archimate` (or `ARCHIMPORT_HOME`) | Folder holding the models |
+| `--aliases` | `<home>/aliases.csv` if present | CSV of name aliases ("CustMaster" = "Customer MDM") used when merging |
+| `--dry-run` | off | Load and chunk only; print the plan without calling the LLM |
+| `--no-cache` | off | Ignore cached replies |
 
-Exit codes: `0` success, `1` configuration error, `2` some documents failed (the rest are still written), `3` nothing could be processed.
+`python -m archimport` and `python archimport` (from the repo root) are equivalent.
+
+A document is identified by its file name. Importing a file whose name is already in the model replaces that document's earlier contribution; if the new import of it has failures, the earlier contribution is kept.
+
+Exit codes: `0` success, `1` configuration error, `2` some documents failed (the rest are still imported), `3` nothing in this import could be processed.
 
 ## Pipeline
 
-Six steps, run in order for each document, then once across all documents for merge and write.
+Six steps: steps 1-3 for each imported document, then 4-6 once over every document in the model (earlier imports come from the model's ledger, see Outputs).
 
 1. **Load.** Turn each file into a list of text blocks, each with a location.
    - PDF (`pdfplumber`): one block per page of text, plus one block per detected table, rendered as pipe-separated rows. Location = `page N` (and `table K` for tables).
    - Word (`python-docx`): paragraphs grouped under their heading path, plus one block per table. Location = heading path (`3 Application Architecture > 3.2 Events`) or `table K`.
    - A PDF page with no extractable text is logged as skipped (likely a scan), not guessed at.
-2. **Chunk.** Pack blocks into chunks of at most `CHUNK_CHARS`, never splitting a block unless it alone exceeds the limit. Each chunk keeps the locations of the blocks it contains.
-3. **Extract.** Send each chunk to the LLM with the extraction prompt (up to `LLM_CONCURRENCY` chunks at a time; results are always processed in document order, so the output doesn't depend on it) and parse the JSON reply (see Extraction contract). If the reply isn't valid JSON, retry once with the parser error appended; if it still fails, log the chunk as failed and move on. Replies are cached on disk by a hash of (file content, chunk text, model, prompt version), so reruns and `--resume` don't pay twice.
-4. **Merge.** Combine results across chunks and documents. Elements merge when they have the same ArchiMate type and the same normalized name (case, whitespace, and punctuation folded, then the alias list applied). Provenance from every source is kept. Relationships merge on (type, source, target).
+2. **Chunk.** Pack blocks into chunks of at most `CHUNK_CHARS`, never splitting a block unless it alone exceeds the limit. Each chunk keeps the locations of the blocks it contains. With a hosted model the default limit (600,000 characters) means a whole document goes in one request: more context, fewer cross-chunk gaps, less hallucination. If a reply is cut off at the output limit, the document is re-chunked at half the size and extracted again (up to three times).
+3. **Extract.** Send each chunk to the LLM with the extraction prompt (up to `LLM_CONCURRENCY` chunks at a time; results are always processed in document order, so the output doesn't depend on it) and parse the JSON reply (see Extraction contract). If the reply isn't valid JSON, retry once with the parser error appended; if it still fails, log the chunk as failed and move on. Replies are cached on disk by a hash of (file content, chunk text, model, prompt version), so re-imports don't pay twice.
+4. **Merge.** Combine results across chunks and all documents in the model, in sorted file-name order so the import order never changes the output. Elements merge when they have the same ArchiMate type and the same normalized name (case, whitespace, and punctuation folded, then the alias list applied). Provenance from every source is kept. Relationships merge on (type, source, target).
 5. **Validate.** Apply the rules in Validation rules. Failures drop or downgrade a claim and are always written to the review file, never silently discarded.
-6. **Write.** Produce the exchange XML and the review file in `--out`.
+6. **Write.** Replace the imported documents' entries in the ledger, then write the exchange XML and the review file for the whole model.
 
 ## Extraction contract
 
@@ -168,13 +176,17 @@ The permitted-relationship check reads a small data file, `archimport/rules/rela
 
 ## Outputs
 
-Three files in `--out`:
+Each model lives in the home folder (`./archimate` by default):
 
 | File | Contents |
 | --- | --- |
-| `model.xml` | The ArchiMate model in the [Open Group exchange format](https://www.opengroup.org/xsd/archimate/): elements and relationships only, no diagrams (any importing tool can draw views) |
-| `review.csv` | One row per claim: kept, downgraded, or removed, with the reason, basis, confidence, file, location, and excerpt |
-| `run.json` | Run log: files processed, chunks, failures, skipped pages, model name, prompt version, duration |
+| `<slug>.xml` | The ArchiMate model in the [Open Group exchange format](https://www.opengroup.org/xsd/archimate/): elements and relationships only, no diagrams (any importing tool can draw views) |
+| `<slug>.review.csv` | One row per claim from every document in the model: kept, downgraded, or removed, with the reason, basis, confidence, file, location, and excerpt; plus failed chunks |
+| `.<slug>/ledger.json` | The validated claims of each document (before merging): what every import rebuilds the model from |
+| `.<slug>/run.json` | Log of the last import: files, chunks, failures, skipped pages, provider and model, prompt version, duration |
+| `.<slug>/cache/` | Cached LLM replies |
+
+The model file is always derived from the ledger. If it changed since the tool last wrote it (for example saved from Archi), it is copied to `<slug>.edited-<timestamp>.xml` with a warning before being rewritten.
 
 **Provenance in the exchange file.** Each element and relationship carries these ArchiMate properties, declared once under `propertyDefinitions`:
 
@@ -223,6 +235,7 @@ About ten small modules, one job each:
 ```
 archimport/
   __main__.py        # CLI (argparse), wires the pipeline together
+  store.py           # model location, name resolution, the claims ledger, edit backups
   config.py          # reads and checks the environment variables
   load_pdf.py        # pdfplumber -> text blocks with page/table locations
   load_docx.py       # python-docx -> text blocks with heading-path/table locations
@@ -258,6 +271,9 @@ The minimal version is done when all of these pass on a sample set of real docum
 - [ ] `model.xml` validates against the Open Group exchange-format XSD (checked in tests with \`xmllint\` or \`lxml\` as a dev-only dependency) and imports into Archi with properties intact
 - [ ] Every removed or downgraded claim appears in `review.csv` with a reason
 - [ ] A rerun on unchanged documents produces identical identifiers and makes no LLM calls (cache hit)
+- [ ] Importing a second document into a model keeps everything from the first; importing documents in a different order produces a byte-identical model
+- [ ] Re-importing a changed document replaces its earlier contribution; a failed re-import keeps it
+- [ ] The only required input is `archimport <file> [name]` plus one LLM key or base URL
 - [ ] One failing document doesn't stop the others; the run ends with exit code `2`
 
 ## Open questions
@@ -267,4 +283,5 @@ The minimal version is done when all of these pass on a sample set of real docum
 - [ ] If a local model is used: is a context window of at least 16k tokens available? If not, lower `CHUNK_CHARS`.
 - [ ] Are any of the PDFs scanned? If so, OCR becomes a version 2 item.
 - [ ] Should baseline, transition, and target states come in version 2, or is a single current-state model enough to start?
+- [ ] Should edits made to the model in Archi be merged back on the next import (today the edited file is backed up)?
 - [ ] Which document-level metadata (owner, approval date, version) should be copied onto elements as properties?

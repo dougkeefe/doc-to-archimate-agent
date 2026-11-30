@@ -124,7 +124,8 @@ def test_anthropic_request_shape():
     assert headers["anthropic-beta"] == llm.FALLBACK_BETA
     assert "authorization" not in headers
     assert body["model"] == "claude-sonnet-5-5"
-    assert body["max_tokens"] == 16000
+    assert body["max_tokens"] == 64000
+    assert body["stream"] is True
     assert body["system"] == "You extract."
     assert body["messages"] == [{"role": "user", "content": "chunk"}]
     assert body["cache_control"] == {"type": "ephemeral"}
@@ -210,3 +211,89 @@ def test_anthropic_malformed_response():
     with FakeLLM(sequence((200, '{"nope": true}'))) as fake:
         with pytest.raises(llm.LLMError, match="unexpected response"):
             llm.chat(MESSAGES, acfg(fake))
+
+
+# ---------------------------------------------------------------- streaming, truncation, model listing
+
+
+def ocfg(fake, **extra):
+    return load_config({"LLM_PROVIDER": "openai", "LLM_BASE_URL": fake.base_url, "OPENAI_API_KEY": "sk-oa", **extra})
+
+
+def test_openai_streams_and_joins_deltas():
+    with FakeLLM(sequence(completion('{"elements": [], "relationships": []}'))) as fake:
+        assert llm.chat(MESSAGES, ocfg(fake)) == '{"elements": [], "relationships": []}'
+    body = fake.requests[0]
+    assert body["stream"] is True and body["model"] == "gpt-6.1-sol"
+    assert {k.lower(): v for k, v in fake.headers[0].items()}["authorization"] == "Bearer sk-oa"
+
+
+def test_local_server_is_not_streamed():
+    with FakeLLM(sequence(completion("x"))) as fake:
+        llm.chat(MESSAGES, cfg(fake))
+    assert "stream" not in fake.requests[0]
+
+
+def test_openai_length_finish_is_truncated():
+    cut = (200, json.dumps({"choices": [{"message": {"content": '{"elements": ['}, "finish_reason": "length"}]}))
+    with FakeLLM(sequence(cut)) as fake:
+        with pytest.raises(llm.LLMError) as e:
+            llm.chat(MESSAGES, ocfg(fake))
+    assert e.value.truncated and not e.value.unreachable
+
+
+def test_anthropic_max_tokens_is_truncated():
+    with FakeLLM(sequence(message('{"elements": [', "max_tokens"))) as fake:
+        with pytest.raises(llm.LLMError) as e:
+            llm.chat(MESSAGES, acfg(fake))
+    assert e.value.truncated
+
+
+def test_sse_parsing():
+    text = "event: a\ndata: one\n\n: comment\ndata: two\ndata: lines\n\ndata:[DONE]\n"
+    assert llm._sse_data(text) == ["one", "two\nlines", "[DONE]"]
+
+
+def test_openai_stream_error_event():
+    stream = 'data: {"choices": [{"delta": {"content": "x"}}]}\n\ndata: {"error": {"message": "server overloaded"}}\n\n'
+    with FakeLLM(sequence((200, stream))) as fake:
+        with pytest.raises(llm.LLMError, match="server overloaded"):
+            llm.chat(MESSAGES, ocfg(fake))
+
+
+def test_anthropic_stream_error_event():
+    stream = ('event: message_start\ndata: {"type": "message_start", "message": {"model": "m", "usage": {}}}\n\n'
+              'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n')
+    with FakeLLM(sequence((200, stream))) as fake:
+        with pytest.raises(llm.LLMError, match="overloaded_error: Overloaded"):
+            llm.chat(MESSAGES, acfg(fake))
+
+
+def test_anthropic_stream_refusal_and_fallback_usage():
+    before = llm.stats["fallback_replies"]
+    usage = {"output_tokens": 3, "iterations": [{"type": "message"}, {"type": "fallback_message"}]}
+    with FakeLLM(sequence(message("ok", usage=usage))) as fake:
+        assert llm.chat(MESSAGES, acfg(fake)) == "ok"
+    assert llm.stats["fallback_replies"] == before + 1
+    refusal = message("", "refusal", stop_details={"type": "refusal", "category": "bio"})
+    with FakeLLM(sequence(refusal)) as fake:
+        with pytest.raises(llm.LLMError, match="declined.*bio"):
+            llm.chat(MESSAGES, acfg(fake))
+
+
+def test_unstreamed_reply_to_a_streamed_request_is_accepted(monkeypatch):
+    # Some gateways ignore "stream" and answer with one JSON body; it is used as is.
+    plain_openai = json.dumps({"choices": [{"message": {"content": "whole"}, "finish_reason": "stop"}]})
+    plain_anthropic = message("whole")[1]
+    c = load_config({"OPENAI_API_KEY": "k"})
+    monkeypatch.setattr(llm, "_send", lambda url, body, headers, cfg: (200, plain_openai))
+    assert llm.chat(MESSAGES, c) == "whole"
+    monkeypatch.setattr(llm, "_send", lambda url, body, headers, cfg: (200, plain_anthropic))
+    assert llm.chat(MESSAGES, load_config({"ANTHROPIC_API_KEY": "k"})) == "whole"
+
+
+def test_list_models():
+    with FakeLLM(sequence(completion("x"))) as fake:
+        fake.models = ["b-model", "a-model"]
+        assert llm.list_models(cfg(fake)) == ["a-model", "b-model"]
+    assert fake.paths == ["/v1/models"]

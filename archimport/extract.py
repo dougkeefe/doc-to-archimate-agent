@@ -27,9 +27,10 @@ class ShapeError(ValueError):
 
 
 class ExtractError(Exception):
-    def __init__(self, message: str, *, unreachable: bool = False):
+    def __init__(self, message: str, *, unreachable: bool = False, truncated: bool = False):
         super().__init__(message)
         self.unreachable = unreachable
+        self.truncated = truncated  # reply cut off at the output limit: retry with less input
 
 
 def system_prompt() -> str:
@@ -203,7 +204,7 @@ class Extractor:
         try:
             return self.chat(messages, self.cfg)
         except llm.LLMError as e:
-            raise ExtractError(str(e), unreachable=e.unreachable) from None
+            raise ExtractError(str(e), unreachable=e.unreachable, truncated=e.truncated) from None
 
     def extract(self, chunk: Chunk) -> dict:
         """Return the parsed reply for a chunk. Raises ExtractError if it can't be obtained. Thread-safe."""

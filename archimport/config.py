@@ -19,13 +19,19 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # Hosted providers: default endpoint and the provider's own API key variable.
 DEFAULT_BASE_URLS = {"anthropic": "https://api.anthropic.com/v1", "openai": "https://api.openai.com/v1"}
 PROVIDER_KEY_VARS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
-DEFAULT_MODELS = {"anthropic": "claude-sonnet-5-5"}
+DEFAULT_MODELS = {"anthropic": "claude-sonnet-5-5", "openai": "gpt-6.1-sol"}
+
+# Defaults that depend on the provider. Hosted models have very large context windows, so a
+# whole document goes in one request (fewer chunks, more context, less hallucination); local
+# servers usually have small windows and handle one request at a time.
+HOSTED_DEFAULTS = {"chunk_chars": 600_000, "concurrency": 4, "max_tokens": 64_000}
+LOCAL_DEFAULTS = {"chunk_chars": 12_000, "concurrency": 1, "max_tokens": 16_000}
 
 EXAMPLES = (
     "Examples:\n"
-    "  Anthropic:  export ANTHROPIC_API_KEY=...            (model defaults to claude-sonnet-5-5)\n"
-    "  OpenAI:     export OPENAI_API_KEY=... LLM_MODEL=<model id>\n"
-    "  Local:      export LLM_BASE_URL=http://localhost:11434/v1 LLM_MODEL=llama3.1:70b"
+    "  Anthropic:  export ANTHROPIC_API_KEY=...   (model defaults to claude-sonnet-5-5)\n"
+    "  OpenAI:     export OPENAI_API_KEY=...      (model defaults to gpt-6.1-sol)\n"
+    "  Local:      export LLM_BASE_URL=http://localhost:11434/v1   (uses the server's only model, or set LLM_MODEL)"
 )
 
 
@@ -146,6 +152,11 @@ def _optional_settings(env: Mapping[str, str]) -> dict:
     return kwargs
 
 
+def _with_defaults(provider: str, kwargs: dict) -> dict:
+    defaults = LOCAL_DEFAULTS if provider == "openai-compatible" else HOSTED_DEFAULTS
+    return {**defaults, **kwargs}
+
+
 def load_config(env: Mapping[str, str] | None = None, *, require_llm: bool = True) -> Config:
     """Build a Config from environment variables.
 
@@ -160,15 +171,17 @@ def load_config(env: Mapping[str, str] | None = None, *, require_llm: bool = Tru
         except ConfigError:
             provider = "openai-compatible"
         return Config(base_url=_get(env, "LLM_BASE_URL").rstrip("/"), model=_get(env, "LLM_MODEL"),
-                      provider=provider, **kwargs)
+                      provider=provider, **_with_defaults(provider, kwargs))
 
     provider = resolve_provider(env)
+    kwargs = _with_defaults(provider, kwargs)
     base_url = (_get(env, "LLM_BASE_URL") or DEFAULT_BASE_URLS.get(provider, "")).rstrip("/")
     model = _get(env, "LLM_MODEL") or DEFAULT_MODELS.get(provider, "")
     key_var = PROVIDER_KEY_VARS.get(provider)
     api_key = _get(env, "LLM_API_KEY") or (_get(env, key_var) if key_var else "")
 
-    missing = [n for n, v in (("LLM_BASE_URL", base_url), ("LLM_MODEL", model)) if not v]
+    # A local server's model may be left out: the CLI then asks the server (llm.list_models).
+    missing = ["LLM_BASE_URL"] if not base_url else []
     if key_var and not api_key:
         missing.append(f"{key_var} (or LLM_API_KEY)")
     if missing:

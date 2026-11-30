@@ -160,8 +160,8 @@ def test_document_without_text_counts_as_failed(tmp_path):
     (blank.parent / "good.pdf").write_bytes((SAMPLES / "Billing Overview.pdf").read_bytes())
     with FakeLLM(sequence(completion('{"elements": [], "relationships": []}'))) as fake:
         env = {"LLM_BASE_URL": fake.base_url, "LLM_MODEL": "m"}
-        assert main([str(blank.parent), "--out", str(tmp_path / "out")], env=env) == 2
-    run = json.loads((tmp_path / "out" / "run.json").read_text())
+        assert main([str(blank.parent), "M", "--home", str(tmp_path / "out")], env=env) == 2
+    run = json.loads((tmp_path / "out" / ".m" / "run.json").read_text())
     scan = next(f for f in run["files"] if f["file"] == "scan.pdf")
     assert scan["status"] == "failed" and scan["error"] == "no extractable text"
 
@@ -179,8 +179,8 @@ def test_unexpected_error_in_one_chunk_does_not_stop_run(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "validate_chunk", flaky)
     with FakeLLM(sequence(completion('{"elements": [], "relationships": []}'))) as fake:
         env = {"LLM_BASE_URL": fake.base_url, "LLM_MODEL": "m"}
-        assert main([str(SAMPLES), "--out", str(tmp_path)], env=env) == 2
-    run = json.loads((tmp_path / "run.json").read_text())
+        assert main([str(SAMPLES), "M", "--home", str(tmp_path)], env=env) == 2
+    run = json.loads((tmp_path / ".m" / "run.json").read_text())
     assert run["failed_chunks"][0]["error"] == "unexpected error: RuntimeError: boom"
 
 
