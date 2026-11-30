@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "tone": "harsh",
+  "mergeTargetBranches": ["master"],
+  "decisionRegister": {
+    "enabled": true
+  },
+  "ship": {
+    "testCommand": ".venv/bin/python -m pytest -q",
+    "targetBranch": "master",
+    "autoMerge": false
+  }
+}

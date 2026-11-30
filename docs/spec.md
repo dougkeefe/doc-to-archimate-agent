@@ -1,0 +1,258 @@
+# Document-to-ArchiMate Import Agent: Minimal Spec
+
+Nov 29, 2026 · @Doug
+
+## Purpose and scope
+
+A local command-line tool that reads PDF and Word architecture documents and writes an ArchiMate 3.2 model in the Open Group exchange format, with a provenance link on every element and relationship. Everything it writes has status `proposed`; a person reviews it afterwards.
+
+**In scope**
+
+- Inputs: `.pdf` (text-based) and `.docx`
+- Extracting ArchiMate elements and relationships from text and tables
+- Recording provenance for each claim: file, location (page, heading, or table), and a short supporting excerpt
+- Merging duplicates across documents
+- Writing one ArchiMate exchange XML file plus a review file
+
+**Non-goals for this version**
+
+- Scanned or image-only PDFs (no OCR), legacy `.doc`, Visio, images inside documents
+- A review interface, approval workflow, or Git integration
+- Baseline, transition, and target states (a later version)
+- Calling any remote service other than the configured LLM endpoint
+
+## Stack
+
+Python 3.11+, two third-party packages, no framework. The LLM is called over plain HTTP using the OpenAI-compatible chat API, which most local model servers (Ollama, LM Studio, vLLM, llama.cpp server) and internal gateways expose, so swapping models is a config change.
+
+| Package | Purpose | License |
+| --- | --- | --- |
+| `pdfplumber` | PDF text and tables, with page numbers | MIT |
+| `python-docx` | Word paragraphs, heading levels, and tables | MIT |
+| Standard library only | HTTP (`urllib`), JSON, XML (`xml.etree`), CLI (`argparse`), hashing | n/a |
+
+**LLM configuration (environment variables)**
+
+| Variable | Required | Default | Example |
+| --- | --- | --- | --- |
+| `LLM_BASE_URL` | Yes | none | `http://localhost:11434/v1` |
+| `LLM_MODEL` | Yes | none | `llama3.1:70b` |
+| `LLM_API_KEY` | No | empty | token for an internal gateway |
+| `LLM_TEMPERATURE` | No | `0` | `0` |
+| `LLM_TIMEOUT_S` | No | `120` | `300` |
+| `LLM_JSON_MODE` | No | `true` | sends `response_format: json_object` when the server supports it |
+| `CHUNK_CHARS` | No | `12000` | size of each text chunk sent to the model |
+
+The tool reads these at startup, fails fast with a clear message if a required one is missing, and never logs the API key.
+
+## Usage
+
+One command, pointed at a file or a folder:
+
+```bash
+export LLM_BASE_URL=http://localhost:11434/v1
+export LLM_MODEL=llama3.1:70b
+
+python -m archimport ./docs --out ./out --model-name "Order-to-Cash"
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `inputs` (positional) | required | One or more files or folders; folders are scanned for `.pdf` and `.docx` |
+| `--out` | `./out` | Output folder |
+| `--model-name` | `Imported model` | Name written into the exchange file |
+| `--aliases` | none | Optional CSV of name aliases ("CustMaster" = "Customer MDM") used when merging |
+| `--dry-run` | off | Load and chunk only; print the chunk plan without calling the LLM |
+| `--resume` | off | Skip chunks already in the cache (see Pipeline step 3) |
+
+Exit codes: `0` success, `1` configuration error, `2` some documents failed (the rest are still written), `3` nothing could be processed.
+
+## Pipeline
+
+Six steps, run in order for each document, then once across all documents for merge and write.
+
+1. **Load.** Turn each file into a list of text blocks, each with a location.
+   - PDF (`pdfplumber`): one block per page of text, plus one block per detected table, rendered as pipe-separated rows. Location = `page N` (and `table K` for tables).
+   - Word (`python-docx`): paragraphs grouped under their heading path, plus one block per table. Location = heading path (`3 Application Architecture > 3.2 Events`) or `table K`.
+   - A PDF page with no extractable text is logged as skipped (likely a scan), not guessed at.
+2. **Chunk.** Pack blocks into chunks of at most `CHUNK_CHARS`, never splitting a block unless it alone exceeds the limit. Each chunk keeps the locations of the blocks it contains.
+3. **Extract.** Send each chunk to the LLM with the extraction prompt and parse the JSON reply (see Extraction contract). If the reply isn't valid JSON, retry once with the parser error appended; if it still fails, log the chunk as failed and move on. Replies are cached on disk by a hash of (file content, chunk text, model, prompt version), so reruns and `--resume` don't pay twice.
+4. **Merge.** Combine results across chunks and documents. Elements merge when they have the same ArchiMate type and the same normalized name (case, whitespace, and punctuation folded, then the alias list applied). Provenance from every source is kept. Relationships merge on (type, source, target).
+5. **Validate.** Apply the rules in Validation rules. Failures drop or downgrade a claim and are always written to the review file, never silently discarded.
+6. **Write.** Produce the exchange XML and the review file in `--out`.
+
+## Extraction contract
+
+Each chunk is sent with a fixed system prompt (versioned in `prompts/extract_v1.txt`), the list of allowed types, the chunk's block locations, and the chunk text. The model must return exactly this JSON shape:
+
+```json
+{
+  "elements": [
+    {
+      "ref": "e1",
+      "type": "ApplicationComponent",
+      "name": "Order Service",
+      "documentation": "Handles order capture and publishes order events.",
+      "properties": { "owner": "Order Platform Team" },
+      "provenance": {
+        "location": "3 Application Architecture > 3.2 Events",
+        "excerpt": "Order Service publishes OrderPlaced to the orders topic",
+        "basis": "extracted",
+        "rationale": null
+      },
+      "confidence": 0.92
+    }
+  ],
+  "relationships": [
+    {
+      "type": "Flow",
+      "source": "e1",
+      "target": "e2",
+      "name": "OrderPlaced events",
+      "properties": { "protocol": "Kafka" },
+      "provenance": { "location": "...", "excerpt": "...", "basis": "extracted", "rationale": null },
+      "confidence": 0.88
+    }
+  ]
+}
+```
+
+**Prompt rules** (stated in the system prompt and enforced in validation):
+
+- Use only facts stated in the chunk. No outside knowledge about what systems "usually" do.
+- Use only the allowed ArchiMate types listed below. Anything that doesn't fit is left out.
+- `excerpt` is copied word for word from the chunk, 300 characters at most.
+- `location` is one of the block locations supplied with the chunk.
+- `basis` is `extracted` when the chunk states the fact directly, `inferred` when the model reasoned to it; `inferred` requires a one-sentence `rationale`.
+- `confidence` is 0 to 1. When in doubt, omit the claim.
+- Return empty arrays when the chunk has nothing to extract.
+
+**Allowed types (version 1)**
+
+| Category | Types |
+| --- | --- |
+| Business and strategy | BusinessActor, BusinessRole, BusinessProcess, BusinessFunction, BusinessService, BusinessObject, Capability, ValueStream |
+| Application and data | ApplicationComponent, ApplicationInterface, ApplicationService, DataObject |
+| Technology | Node, Device, SystemSoftware, TechnologyService, CommunicationNetwork, Artifact |
+| Motivation (incl. security) | Stakeholder, Driver, Goal, Requirement, Constraint, Principle |
+| Relationships | Composition, Aggregation, Assignment, Realization, Serving, Access, Influence, Triggering, Flow, Specialization, Association |
+
+## Validation rules
+
+Every rule either passes the claim through, downgrades it, or removes it from the model. Downgraded and removed claims are always listed in the review file with the reason.
+
+| Rule | Check | On failure |
+| --- | --- | --- |
+| Valid reply | The reply parses and matches the JSON shape | Retry once with the error; then mark the chunk failed |
+| Allowed type | Element and relationship types are in the allowed list | Remove; reason `type_not_allowed` |
+| Provenance present | `location` and `excerpt` are non-empty | Remove; reason `no_provenance` |
+| Excerpt found | The excerpt appears in the chunk text (after normalizing whitespace and quote characters) | Keep, but set `basis` to `inferred`, cap confidence at 0.5; reason `excerpt_not_found` |
+| Known location | `location` is one of the chunk's block locations | Replace with the chunk's first location; reason `location_corrected` |
+| Inferred has rationale | Every `inferred` claim has a `rationale` | Remove; reason `no_rationale` |
+| Endpoints exist | A relationship's source and target resolve to elements | Remove; reason `dangling_relationship` |
+| Permitted relationship | The (source type, relationship, target type) triple is allowed by ArchiMate 3.2 | Remove from the model; reason `relationship_not_permitted` |
+| Confidence range | 0 to 1 | Clamp |
+
+The permitted-relationship check reads a small data file, `archimport/rules/relationships.csv`, built once from the relationship tables in the ArchiMate 3.2 specification (Appendix B). Association is permitted between any two elements.
+
+## Outputs
+
+Three files in `--out`:
+
+| File | Contents |
+| --- | --- |
+| `model.xml` | The ArchiMate model in the [Open Group exchange format](https://www.opengroup.org/xsd/archimate/): elements and relationships only, no diagrams (any importing tool can draw views) |
+| `review.csv` | One row per claim: kept, downgraded, or removed, with the reason, basis, confidence, file, location, and excerpt |
+| `run.json` | Run log: files processed, chunks, failures, skipped pages, model name, prompt version, duration |
+
+**Provenance in the exchange file.** Each element and relationship carries these ArchiMate properties, declared once under `propertyDefinitions`:
+
+| Property | Example |
+| --- | --- |
+| `status` | `proposed` |
+| `basis` | `extracted` or `inferred` |
+| `confidence` | `0.92` |
+| `source` | `OTC Integration Architecture.docx#3.2 Events` (semicolon-separated when merged from several) |
+| `excerpt` | the supporting text from the first source |
+| `rationale` | only for inferred claims |
+
+A trimmed example:
+
+```xml
+<model xmlns="http://www.opengroup.org/xsd/archimate/3.0/"
+       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+       identifier="id-model">
+  <name xml:lang="en">Order-to-Cash</name>
+  <elements>
+    <element identifier="id-3f9a1c2e7b10" xsi:type="ApplicationComponent">
+      <name xml:lang="en">Order Service</name>
+      <properties>
+        <property propertyDefinitionRef="pd-status"><value xml:lang="en">proposed</value></property>
+        <property propertyDefinitionRef="pd-source"><value xml:lang="en">OTC Integration Architecture.docx#3.2 Events</value></property>
+      </properties>
+    </element>
+  </elements>
+  <relationships>
+    <relationship identifier="id-8d21e04a5c33" xsi:type="Flow"
+                  source="id-3f9a1c2e7b10" target="id-b7c0e9f14a28"/>
+  </relationships>
+  <propertyDefinitions>
+    <propertyDefinition identifier="pd-status" type="string"><name xml:lang="en">status</name></propertyDefinition>
+    <propertyDefinition identifier="pd-source" type="string"><name xml:lang="en">source</name></propertyDefinition>
+  </propertyDefinitions>
+</model>
+```
+
+Identifiers are deterministic (a hash of type and normalized name, or of type, source, and target for relationships), so rerunning on the same documents produces the same IDs.
+
+## Project layout
+
+About ten small modules, one job each:
+
+```
+archimport/
+  __main__.py        # CLI (argparse), wires the pipeline together
+  config.py          # reads and checks the environment variables
+  load_pdf.py        # pdfplumber -> text blocks with page/table locations
+  load_docx.py       # python-docx -> text blocks with heading-path/table locations
+  chunk.py           # packs blocks into chunks under CHUNK_CHARS
+  llm.py             # one function: chat(messages) -> str, OpenAI-compatible HTTP via urllib
+  extract.py         # builds the prompt, calls llm, parses JSON, retries once, caches replies
+  merge.py           # name normalization, alias list, de-duplication
+  validate.py        # the rules above
+  write_xml.py       # exchange-format XML via xml.etree
+  write_review.py    # review.csv and run.json
+  rules/relationships.csv
+  prompts/extract_v1.txt
+tests/
+  samples/           # a few real, approved PDF and Word files
+  test_*.py          # pytest (dev dependency only)
+requirements.txt     # pdfplumber, python-docx
+```
+
+`llm.py` is the only place that knows about the model endpoint, so supporting a provider with a different API later means changing one file.
+
+## Acceptance criteria
+
+The minimal version is done when all of these pass on a sample set of real documents:
+
+- [ ] Runs locally with Python 3.11+ and only `pdfplumber` and `python-docx` installed
+- [ ] Switching `LLM_BASE_URL` and `LLM_MODEL` between two OpenAI-compatible servers needs no code change
+- [ ] Missing required environment variables stop the run with a clear message and exit code `1`
+- [ ] Text PDFs and `.docx` files load with correct page or heading-path locations; tables come through as rows
+- [ ] Pages with no extractable text are logged as skipped
+- [ ] Every element and relationship in `model.xml` has `status`, `basis`, `confidence`, and `source` properties
+- [ ] Every excerpt marked `extracted` is found in the source text
+- [ ] No element or relationship uses a type outside the allowed list, and every relationship triple is permitted by ArchiMate 3.2
+- [ ] `model.xml` validates against the Open Group exchange-format XSD (checked in tests with \`xmllint\` or \`lxml\` as a dev-only dependency) and imports into Archi with properties intact
+- [ ] Every removed or downgraded claim appears in `review.csv` with a reason
+- [ ] A rerun on unchanged documents produces identical identifiers and makes no LLM calls (cache hit)
+- [ ] One failing document doesn't stop the others; the run ends with exit code `2`
+
+## Open questions
+
+- [ ] Which local model server and model will be used first? Extraction quality varies a lot; a quick comparison on 3 to 5 documents is worth doing before tuning prompts.
+- [ ] Is a context window of at least 16k tokens available? If not, lower `CHUNK_CHARS`.
+- [ ] Are any of the PDFs scanned? If so, OCR becomes a version 2 item.
+- [ ] Should baseline, transition, and target states come in version 2, or is a single current-state model enough to start?
+- [ ] Which document-level metadata (owner, approval date, version) should be copied onto elements as properties?
