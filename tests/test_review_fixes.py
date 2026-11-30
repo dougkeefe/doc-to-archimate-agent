@@ -160,8 +160,8 @@ def test_document_without_text_counts_as_failed(tmp_path):
     (blank.parent / "good.pdf").write_bytes((SAMPLES / "Billing Overview.pdf").read_bytes())
     with FakeLLM(sequence(completion('{"elements": [], "relationships": []}'))) as fake:
         env = {"LLM_BASE_URL": fake.base_url, "LLM_MODEL": "m"}
-        assert main([str(blank.parent), "--out", str(tmp_path / "out")], env=env) == 2
-    run = json.loads((tmp_path / "out" / "run.json").read_text())
+        assert main([str(blank.parent), "M", "--home", str(tmp_path / "out")], env=env) == 2
+    run = json.loads((tmp_path / "out" / ".m" / "run.json").read_text())
     scan = next(f for f in run["files"] if f["file"] == "scan.pdf")
     assert scan["status"] == "failed" and scan["error"] == "no extractable text"
 
@@ -179,6 +179,57 @@ def test_unexpected_error_in_one_chunk_does_not_stop_run(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "validate_chunk", flaky)
     with FakeLLM(sequence(completion('{"elements": [], "relationships": []}'))) as fake:
         env = {"LLM_BASE_URL": fake.base_url, "LLM_MODEL": "m"}
-        assert main([str(SAMPLES), "--out", str(tmp_path)], env=env) == 2
-    run = json.loads((tmp_path / "run.json").read_text())
+        assert main([str(SAMPLES), "M", "--home", str(tmp_path)], env=env) == 2
+    run = json.loads((tmp_path / ".m" / "run.json").read_text())
     assert run["failed_chunks"][0]["error"] == "unexpected error: RuntimeError: boom"
+
+
+# ---------------------------------------------------------------- hosted-provider review fixes
+
+
+def test_interrupt_cancels_queued_chunks_when_concurrent():
+    """Ctrl-C during a parallel run must not keep sending (and paying for) every queued chunk.
+
+    Guards behaviour rather than a reproduced bug: CPython's Executor.map already cancels pending
+    futures when interrupted; _extract_all also cancels explicitly so it doesn't rely on that.
+    """
+    import threading
+    import time
+
+    from archimport.__main__ import _extract_all
+
+    calls = []
+    lock = threading.Lock()
+
+    class Interrupting:
+        def extract(self, chunk):
+            with lock:
+                calls.append(chunk)
+            if chunk == 0:
+                raise KeyboardInterrupt
+            time.sleep(0.05)
+            return {"elements": [], "relationships": []}
+
+    with pytest.raises(KeyboardInterrupt):
+        _extract_all(Interrupting(), list(range(40)), 2, label=str)
+    assert len(calls) < 10, f"{len(calls)} of 40 chunks were still sent after the interrupt"
+
+
+def test_non_finite_retry_after_falls_back_to_backoff():
+    from archimport import llm
+
+    assert llm._retry_after({"Retry-After": "nan"}) is None
+    assert llm._retry_after({"Retry-After": "inf"}) is None
+    assert llm._retry_after({"retry-after": "3"}) == 3.0
+
+
+@pytest.mark.parametrize("url,provider,key_var", [
+    ("https://api.anthropic.com/v1", "anthropic", "ANTHROPIC_API_KEY"),
+    ("https://API.OpenAI.com/v1/", "openai", "OPENAI_API_KEY"),
+])
+def test_base_url_on_hosted_api_host_infers_that_provider(url, provider, key_var):
+    """LLM_BASE_URL pointed at Anthropic's API used to be sent OpenAI-format requests without a key."""
+    from archimport.config import load_config
+
+    cfg = load_config({"LLM_BASE_URL": url, key_var: "k", "LLM_MODEL": "m"})
+    assert (cfg.provider, cfg.api_key) == (provider, "k")

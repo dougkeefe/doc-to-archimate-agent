@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -26,9 +27,10 @@ class ShapeError(ValueError):
 
 
 class ExtractError(Exception):
-    def __init__(self, message: str, *, unreachable: bool = False):
+    def __init__(self, message: str, *, unreachable: bool = False, truncated: bool = False):
         super().__init__(message)
         self.unreachable = unreachable
+        self.truncated = truncated  # reply cut off at the output limit: retry with less input
 
 
 def system_prompt() -> str:
@@ -167,6 +169,7 @@ class Extractor:
         self.chat = chat
         self.cache_hits = 0
         self.llm_calls = 0
+        self._lock = threading.Lock()  # extract() may run on several threads at once
 
     def _cache_path(self, chunk: Chunk) -> Path:
         return self.cache_dir / f"{cache_key(chunk, self.cfg.model)}.json"
@@ -190,22 +193,25 @@ class Extractor:
             "prompt_version": PROMPT_VERSION,
             "reply": reply,
         }
-        tmp = path.with_suffix(".tmp")
+        # Unique per thread: two identical chunks may be stored at the same time.
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, path)
 
     def _call(self, messages: list[dict]) -> str:
-        self.llm_calls += 1
+        with self._lock:
+            self.llm_calls += 1
         try:
             return self.chat(messages, self.cfg)
         except llm.LLMError as e:
-            raise ExtractError(str(e), unreachable=e.unreachable) from None
+            raise ExtractError(str(e), unreachable=e.unreachable, truncated=e.truncated) from None
 
     def extract(self, chunk: Chunk) -> dict:
-        """Return the parsed reply for a chunk. Raises ExtractError if it can't be obtained."""
+        """Return the parsed reply for a chunk. Raises ExtractError if it can't be obtained. Thread-safe."""
         hit = self.cached(chunk)
         if hit is not None:
-            self.cache_hits += 1
+            with self._lock:
+                self.cache_hits += 1
             return hit
 
         messages = build_messages(chunk)

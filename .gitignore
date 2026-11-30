@@ -6,3 +6,6 @@ __pycache__/
 /out/
 .cache/
 .candid/last-review.json
+.env
+*.egg-info/
+/archimate/
