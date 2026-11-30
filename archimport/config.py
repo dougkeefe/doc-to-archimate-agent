@@ -86,6 +86,10 @@ def _parse_number(name: str, raw: str, cast, minimum, maximum=None):
     return value
 
 
+# A base URL on a hosted provider's own API host means that provider, not a local server.
+_PROVIDER_HOSTS = {"api.anthropic.com": "anthropic", "api.openai.com": "openai"}
+
+
 def resolve_provider(env: Mapping[str, str]) -> str:
     """LLM_PROVIDER, or inferred: a base URL means a local/OpenAI-compatible server, else a hosted key."""
     raw = _get(env, "LLM_PROVIDER").lower()
@@ -93,8 +97,12 @@ def resolve_provider(env: Mapping[str, str]) -> str:
         if raw not in PROVIDERS:
             raise ConfigError(f"LLM_PROVIDER must be one of {', '.join(PROVIDERS)}, got {raw!r}")
         return raw
-    if _get(env, "LLM_BASE_URL"):
-        return "openai-compatible"
+    if base_url := _get(env, "LLM_BASE_URL"):
+        try:
+            host = (urlsplit(base_url).hostname or "").lower()
+        except ValueError:
+            host = ""
+        return _PROVIDER_HOSTS.get(host, "openai-compatible")
     if _get(env, "ANTHROPIC_API_KEY"):
         return "anthropic"
     if _get(env, "OPENAI_API_KEY"):
@@ -115,14 +123,9 @@ def _check_url(base_url: str) -> None:
         raise ConfigError("LLM_BASE_URL has no host name")
 
 
-def load_config(env: Mapping[str, str] | None = None, *, require_llm: bool = True) -> Config:
-    """Build a Config from environment variables.
-
-    With ``require_llm=False`` (used by ``--dry-run``) the LLM variables may be missing.
-    """
-    env = os.environ if env is None else env
-
-    kwargs = {}
+def _optional_settings(env: Mapping[str, str]) -> dict:
+    """The optional LLM_* / CHUNK_CHARS settings that are set, parsed and checked."""
+    kwargs: dict = {}
     if raw := _get(env, "LLM_TEMPERATURE"):
         kwargs["temperature"] = _parse_number("LLM_TEMPERATURE", raw, float, 0.0, 2.0)
         kwargs["temperature_set"] = True
@@ -140,6 +143,16 @@ def load_config(env: Mapping[str, str] | None = None, *, require_llm: bool = Tru
         if raw not in EFFORTS:
             raise ConfigError(f"LLM_EFFORT must be one of {', '.join(EFFORTS)}, got {raw!r}")
         kwargs["effort"] = raw
+    return kwargs
+
+
+def load_config(env: Mapping[str, str] | None = None, *, require_llm: bool = True) -> Config:
+    """Build a Config from environment variables.
+
+    With ``require_llm=False`` (used by ``--dry-run``) the LLM variables may be missing.
+    """
+    env = os.environ if env is None else env
+    kwargs = _optional_settings(env)
 
     if not require_llm:
         try:

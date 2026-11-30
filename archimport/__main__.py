@@ -98,12 +98,8 @@ def _print_plan(loaded: list[tuple[LoadedDoc, list[Chunk]]], file_records: list[
             out.write(f"{rec['file']}: FAILED ({rec['error']})\n")
 
 
-class _NotSent(Exception):
-    """The chunk was not sent because the LLM endpoint kept being unreachable."""
-
-
 def _error_message(error: Exception) -> str:
-    if isinstance(error, (ExtractError, _NotSent)):
+    if isinstance(error, ExtractError):
         return str(error)
     return f"unexpected error: {type(error).__name__}: {error}"
 
@@ -123,7 +119,7 @@ def _extract_all(
     def work(chunk: Chunk) -> tuple[dict | None, Exception | None]:
         nonlocal streak, done
         if abort.is_set():
-            return None, _NotSent("not sent: LLM endpoint unreachable")
+            return None, ExtractError("not sent: LLM endpoint unreachable")
         try:
             reply, error = extractor.extract(chunk), None
         except Exception as e:  # one bad chunk must not stop the run
@@ -143,8 +139,15 @@ def _extract_all(
 
     if concurrency <= 1 or len(chunks) <= 1:
         return [work(c) for c in chunks]
-    with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="llm") as pool:
+    pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="llm")
+    try:
         return list(pool.map(work, chunks))
+    except BaseException:  # e.g. Ctrl-C: never start (and pay for) the queued chunks
+        abort.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        pool.shutdown(wait=True)
 
 
 def run(args: argparse.Namespace, env: Mapping[str, str] | None = None) -> int:
@@ -213,19 +216,18 @@ def run(args: argparse.Namespace, env: Mapping[str, str] | None = None) -> int:
 
     replies = _extract_all(extractor, all_chunks, cfg.concurrency, label_of)
     for chunk, (raw, error) in zip(all_chunks, replies):
-        label = label_of(chunk)
         if error is None:
             try:
                 elements, relationships, dropped = validate_chunk(raw, chunk)
             except Exception as e:  # one bad reply must not stop the run
                 error = e
-                log.error("%s failed: %s", label, _error_message(e))
+                log.error("%s failed: %s", label_of(chunk), _error_message(e))
         if error is not None:
             failures.append(ChunkFailure(chunk.file, chunk.index, chunk.locations, _error_message(error)))
             records_by_name[chunk.file]["failed_chunks"] += 1
             continue
         ok_chunks += 1
-        log.info("%s: %d elements, %d relationships, %d removed", label, len(elements), len(relationships), len(dropped))
+        log.info("%s: %d elements, %d relationships, %d removed", label_of(chunk), len(elements), len(relationships), len(dropped))
         chunk_results.append((elements, relationships))
         removed.extend(dropped)
 

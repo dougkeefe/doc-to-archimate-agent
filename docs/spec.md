@@ -35,7 +35,7 @@ Python 3.11+, two third-party packages, no framework. The LLM is called over pla
 
 **LLM configuration (environment variables)**
 
-`LLM_PROVIDER` picks the API. If it isn't set, it is inferred: `LLM_BASE_URL` set means `openai-compatible`; otherwise `ANTHROPIC_API_KEY` means `anthropic`, and `OPENAI_API_KEY` means `openai`.
+`LLM_PROVIDER` picks the API. If it isn't set, it is inferred: `LLM_BASE_URL` set means `openai-compatible` (unless its host is `api.anthropic.com` or `api.openai.com`, which mean that provider); otherwise `ANTHROPIC_API_KEY` means `anthropic`, and `OPENAI_API_KEY` means `openai`.
 
 | Variable | anthropic | openai | openai-compatible |
 | --- | --- | --- | --- |

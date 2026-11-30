@@ -56,7 +56,7 @@ Environment variables:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LLM_PROVIDER` | inferred | `anthropic`, `openai` or `openai-compatible`. If unset: `LLM_BASE_URL` set → `openai-compatible`, else `ANTHROPIC_API_KEY` → `anthropic`, else `OPENAI_API_KEY` → `openai` |
+| `LLM_PROVIDER` | inferred | `anthropic`, `openai` or `openai-compatible`. If unset: `LLM_BASE_URL` set → `openai-compatible` (or `anthropic`/`openai` if it points at `api.anthropic.com`/`api.openai.com`), else `ANTHROPIC_API_KEY` → `anthropic`, else `OPENAI_API_KEY` → `openai` |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | none | Key for the hosted provider (`LLM_API_KEY` overrides it) |
 | `LLM_API_KEY` | none | Key for any provider, e.g. a gateway token |
 | `LLM_BASE_URL` | provider's API | Required for `openai-compatible`; optional override (a proxy) for the others |

@@ -164,7 +164,7 @@ Anywhere else, catch the specific exceptions. Never use bare `except:` (it swall
 
 **T1. Layout:** tests live in `tests/`, one file per module, `tests/test_<module>.py` (e.g. `test_validate.py`, `test_write_xml.py`), plus `test_e2e.py` (CLI end to end), `test_review_fixes.py` (regressions from review) and `test_live.py` (opt-in). `[observed 13/13 modules have a test file or e2e coverage]`
 
-**T2. Run with `.venv/bin/python -m pytest -q`** (Python 3.11 venv). `pyproject.toml` sets `pythonpath = ["."]`, `testpaths = ["tests"]` and `addopts = "-m 'not live'"`. Current baseline: 128 passed, 1 deselected.
+**T2. Run with `.venv/bin/python -m pytest -q`** (Python 3.11 venv). `pyproject.toml` sets `pythonpath = ["."]`, `testpaths = ["tests"]` and `addopts = "-m 'not live'"`. Current baseline: 163 passed, 1 deselected.
 
 **T3. The default suite never touches the network or a real model.** Use `tests/fakes.py::FakeLLM` (an in-process fake server for both the OpenAI chat and Anthropic Messages APIs) for HTTP-level tests, or inject a `ScriptedChat` callable into `Extractor` for extraction logic. Tests that need a real server are marked `@pytest.mark.live` and skip without `LLM_BASE_URL`/`LLM_MODEL`. `[observed]`
 
@@ -186,7 +186,7 @@ Anywhere else, catch the specific exceptions. Never use bare `except:` (it swall
 
 ### 5.1 Secrets and endpoints
 
-**S1. The API key lives only in `Config.api_key`** (`field(repr=False)`, custom `__repr__` masks it) and is used only in `llm._post` to build the `Authorization` header. It must never appear in a log message, exception message, `run.json`, `review.csv`, `model.xml`, or a cache file. Guarded by `tests/test_config.py::test_api_key_never_in_repr` and `tests/test_e2e.py::test_api_key_not_written`. `[observed]`
+**S1. The API key lives only in `Config.api_key`** (`field(repr=False)`, custom `__repr__` masks it) and is used only in `llm.py` to build the request headers (`Authorization: Bearer` for OpenAI-style APIs, `x-api-key` for Anthropic). Hosted keys are never sent to a base URL inferred as `openai-compatible`. It must never appear in a log message, exception message, `run.json`, `review.csv`, `model.xml`, or a cache file. Guarded by `tests/test_config.py::test_api_key_never_in_repr` and `tests/test_e2e.py::test_api_key_not_written`. `[observed]`
 
 **S2. Never follow HTTP redirects to the LLM endpoint.** `llm._opener` uses `_NoRedirect`; urllib's default handler would resend the API key (`Authorization` or `x-api-key`) to the redirect target. A 3xx becomes an `LLMError` telling the user to fix `LLM_BASE_URL`. Don't replace `_opener.open` with `urllib.request.urlopen`. `[observed]`
 
@@ -206,7 +206,7 @@ Both the documents and the model's replies are untrusted. A document can contain
 
 **S8. Bound loops over document structure.** Document-controlled recursion/iteration must have a limit: style inheritance is capped by `_MAX_STYLE_DEPTH` (circular `basedOn` chains hung the loader before). Apply the same to any future walk over document-defined graphs. `[observed 1/1]`
 
-**S9. Cache writes are atomic:** write `<key>.tmp` then `os.replace` (`Extractor._store`). Cache files live under `<out>/.cache/` and contain replies only — no config, no key. `[observed]`
+**S9. Cache writes are atomic:** write `<key>.<pid>.<thread id>.tmp` (unique, since chunks may be stored in parallel) then `os.replace` (`Extractor._store`). Cache files live under `<out>/.cache/` and contain replies only — no config, no key. `[observed]`
 
 ### 5.3 ArchiMate domain rules
 

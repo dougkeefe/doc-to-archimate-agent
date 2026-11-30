@@ -13,6 +13,7 @@ import email.utils
 import http.client
 import json
 import logging
+import math
 import random
 import threading
 import time
@@ -92,9 +93,11 @@ def _retry_after(headers: dict) -> float | None:
     if not raw:
         return None
     try:
-        return max(0.0, float(raw))
+        seconds = float(raw)
     except ValueError:
         pass
+    else:
+        return max(0.0, seconds) if math.isfinite(seconds) else None
     try:
         when = email.utils.parsedate_to_datetime(raw)
     except (TypeError, ValueError):
@@ -210,6 +213,58 @@ def _chat_openai(messages: list[dict], cfg: Config) -> str:
 # ---------------------------------------------------------------- Anthropic Messages API
 
 
+def _anthropic_request(messages: list[dict], cfg: Config) -> tuple[dict, dict]:
+    """Headers and body for POST /messages. OpenAI-style system messages become ``system``."""
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "x-api-key": cfg.api_key,
+        "anthropic-version": ANTHROPIC_VERSION,
+    }
+    body: dict = {
+        "model": cfg.model,
+        "max_tokens": cfg.max_tokens,
+        "messages": [{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "system"],
+        # The system prompt is the same for every chunk, so cache it.
+        "cache_control": {"type": "ephemeral"},
+    }
+    if system := "\n\n".join(m["content"] for m in messages if m["role"] == "system"):
+        body["system"] = system
+    if cfg.effort:
+        body["output_config"] = {"effort": cfg.effort}
+    # If the model declines a chunk, let the API re-run it on a fallback model.
+    if not _unsupported(cfg, "fallbacks"):
+        body["fallbacks"] = "default"
+        headers["anthropic-beta"] = FALLBACK_BETA
+    return headers, body
+
+
+def _anthropic_text(text: str, cfg: Config) -> str:
+    """The reply text from a Messages API response; refusals and cut-off replies are errors."""
+    try:
+        data = json.loads(text)
+        stop = data.get("stop_reason")
+        parts = [b["text"] for b in data["content"] if isinstance(b, dict) and b.get("type") == "text"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise LLMError(f"unexpected response from LLM server: {text[:300]}") from None
+
+    if stop == "refusal":
+        details = data.get("stop_details") or {}
+        category = details.get("category") if isinstance(details, dict) else None
+        raise LLMError(f"the model declined this chunk (refusal{f': {category}' if category else ''})")
+    if stop == "max_tokens":
+        raise LLMError(f"reply cut off at LLM_MAX_TOKENS={cfg.max_tokens}; raise LLM_MAX_TOKENS or lower CHUNK_CHARS")
+
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    if any(isinstance(i, dict) and i.get("type") == "fallback_message" for i in usage.get("iterations") or []):
+        _count("fallback_replies")
+        log.info("reply served by fallback model %s", data.get("model"))
+
+    if not parts or not all(isinstance(p, str) for p in parts):
+        raise LLMError("LLM server returned no text content")
+    return "".join(parts)
+
+
 def _chat_anthropic(messages: list[dict], cfg: Config) -> str:
     global _warned_temperature
     if cfg.temperature_set and not _warned_temperature:
@@ -217,32 +272,8 @@ def _chat_anthropic(messages: list[dict], cfg: Config) -> str:
         log.warning("LLM_TEMPERATURE is ignored for Anthropic models (the Messages API no longer accepts it)")
 
     url = f"{cfg.base_url}/messages"
-    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
-    turns = [{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "system"]
-
     while True:
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "x-api-key": cfg.api_key,
-            "anthropic-version": ANTHROPIC_VERSION,
-        }
-        body: dict = {
-            "model": cfg.model,
-            "max_tokens": cfg.max_tokens,
-            "messages": turns,
-            # The system prompt is the same for every chunk, so cache it.
-            "cache_control": {"type": "ephemeral"},
-        }
-        if system:
-            body["system"] = system
-        if cfg.effort:
-            body["output_config"] = {"effort": cfg.effort}
-        # If the model declines a chunk, let the API re-run it on a fallback model.
-        if not _unsupported(cfg, "fallbacks"):
-            body["fallbacks"] = "default"
-            headers["anthropic-beta"] = FALLBACK_BETA
-
+        headers, body = _anthropic_request(messages, cfg)
         status, text = _send(url, body, headers, cfg)
         if "fallbacks" in body and _rejects(status, text, "fallback"):
             log.warning("%s does not support refusal fallbacks; continuing without them", cfg.model)
@@ -250,28 +281,4 @@ def _chat_anthropic(messages: list[dict], cfg: Config) -> str:
             continue
         if status != 200:
             raise _http_error(status, text)
-
-        try:
-            data = json.loads(text)
-            blocks = data["content"]
-            stop = data.get("stop_reason")
-            parts = [b["text"] for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
-        except (ValueError, KeyError, TypeError):
-            raise LLMError(f"unexpected response from LLM server: {text[:300]}") from None
-
-        if stop == "refusal":
-            details = data.get("stop_details") or {}
-            category = details.get("category") if isinstance(details, dict) else None
-            raise LLMError(f"the model declined this chunk (refusal{f': {category}' if category else ''})")
-        if stop == "max_tokens":
-            raise LLMError(f"reply cut off at LLM_MAX_TOKENS={cfg.max_tokens}; raise LLM_MAX_TOKENS or lower CHUNK_CHARS")
-
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        iterations = usage.get("iterations") or []
-        if any(isinstance(i, dict) and i.get("type") == "fallback_message" for i in iterations):
-            _count("fallback_replies")
-            log.info("reply served by fallback model %s", data.get("model"))
-
-        if not parts or not all(isinstance(p, str) for p in parts):
-            raise LLMError("LLM server returned no text content")
-        return "".join(parts)
+        return _anthropic_text(text, cfg)
