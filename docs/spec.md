@@ -21,9 +21,11 @@ A local command-line tool that reads PDF and Word architecture documents and wri
 - Baseline, transition, and target states (a later version)
 - Calling any remote service other than the configured LLM endpoint
 
+**Data handling.** The text of every document is sent to the configured LLM. With a hosted provider (Anthropic or OpenAI) that means it leaves the machine, so check that the documents are approved for that provider before running. A local server keeps everything on the machine.
+
 ## Stack
 
-Python 3.11+, two third-party packages, no framework. The LLM is called over plain HTTP using the OpenAI-compatible chat API, which most local model servers (Ollama, LM Studio, vLLM, llama.cpp server) and internal gateways expose, so swapping models is a config change.
+Python 3.11+, two third-party packages, no framework. The LLM is called over plain HTTP (no provider SDKs). The expected setup is a hosted foundation model: Anthropic's Messages API or OpenAI's chat API. Any server that speaks the OpenAI-compatible chat API also works, which covers local model servers (Ollama, LM Studio, vLLM, llama.cpp server) and internal gateways. Switching provider or model is a config change.
 
 | Package | Purpose | License |
 | --- | --- | --- |
@@ -33,25 +35,34 @@ Python 3.11+, two third-party packages, no framework. The LLM is called over pla
 
 **LLM configuration (environment variables)**
 
-| Variable | Required | Default | Example |
-| --- | --- | --- | --- |
-| `LLM_BASE_URL` | Yes | none | `http://localhost:11434/v1` |
-| `LLM_MODEL` | Yes | none | `llama3.1:70b` |
-| `LLM_API_KEY` | No | empty | token for an internal gateway |
-| `LLM_TEMPERATURE` | No | `0` | `0` |
-| `LLM_TIMEOUT_S` | No | `120` | `300` |
-| `LLM_JSON_MODE` | No | `true` | sends `response_format: json_object` when the server supports it |
-| `CHUNK_CHARS` | No | `12000` | size of each text chunk sent to the model |
+`LLM_PROVIDER` picks the API. If it isn't set, it is inferred: `LLM_BASE_URL` set means `openai-compatible`; otherwise `ANTHROPIC_API_KEY` means `anthropic`, and `OPENAI_API_KEY` means `openai`.
 
-The tool reads these at startup, fails fast with a clear message if a required one is missing, and never logs the API key.
+| Variable | anthropic | openai | openai-compatible |
+| --- | --- | --- | --- |
+| `LLM_BASE_URL` | `https://api.anthropic.com/v1` (override for a proxy) | `https://api.openai.com/v1` | required, e.g. `http://localhost:11434/v1` |
+| API key | `ANTHROPIC_API_KEY` or `LLM_API_KEY` (required) | `OPENAI_API_KEY` or `LLM_API_KEY` (required) | `LLM_API_KEY` (optional, e.g. for a gateway) |
+| `LLM_MODEL` | default `claude-sonnet-5-5` | required | required, e.g. `llama3.1:70b` |
+
+| Optional variable | Default | Meaning |
+| --- | --- | --- |
+| `LLM_CONCURRENCY` | `1` | chunks sent at the same time (1 to 32); hosted APIs handle 4 to 8 well |
+| `LLM_TIMEOUT_S` | `300` | seconds to wait for one reply |
+| `LLM_MAX_TOKENS` | `16000` | reply size limit (Anthropic only, where it is required) |
+| `LLM_EFFORT` | model default | `low`, `medium`, `high`, `xhigh` or `max` (Anthropic only) |
+| `LLM_TEMPERATURE` | `0` | OpenAI-style APIs only; dropped automatically if the model rejects it. Anthropic's current API doesn't accept it |
+| `LLM_JSON_MODE` | `true` | OpenAI-style APIs only: sends `response_format: json_object` when the server supports it |
+| `CHUNK_CHARS` | `12000` | size of each text chunk sent to the model |
+
+The tool reads these at startup, fails fast with a clear message if a required one is missing, and never logs the API key. Rate limits (HTTP 429) and server errors (5xx, including Anthropic's 529) are retried up to four times, waiting as long as the server's `Retry-After` header says, or backing off exponentially when there is no header.
 
 ## Usage
 
 One command, pointed at a file or a folder:
 
 ```bash
-export LLM_BASE_URL=http://localhost:11434/v1
-export LLM_MODEL=llama3.1:70b
+export ANTHROPIC_API_KEY=...            # Anthropic; model defaults to claude-sonnet-5-5
+# or: export OPENAI_API_KEY=... LLM_MODEL=<model id>
+# or: export LLM_BASE_URL=http://localhost:11434/v1 LLM_MODEL=llama3.1:70b   (local server)
 
 python -m archimport ./docs --out ./out --model-name "Order-to-Cash"
 ```
@@ -76,7 +87,7 @@ Six steps, run in order for each document, then once across all documents for me
    - Word (`python-docx`): paragraphs grouped under their heading path, plus one block per table. Location = heading path (`3 Application Architecture > 3.2 Events`) or `table K`.
    - A PDF page with no extractable text is logged as skipped (likely a scan), not guessed at.
 2. **Chunk.** Pack blocks into chunks of at most `CHUNK_CHARS`, never splitting a block unless it alone exceeds the limit. Each chunk keeps the locations of the blocks it contains.
-3. **Extract.** Send each chunk to the LLM with the extraction prompt and parse the JSON reply (see Extraction contract). If the reply isn't valid JSON, retry once with the parser error appended; if it still fails, log the chunk as failed and move on. Replies are cached on disk by a hash of (file content, chunk text, model, prompt version), so reruns and `--resume` don't pay twice.
+3. **Extract.** Send each chunk to the LLM with the extraction prompt (up to `LLM_CONCURRENCY` chunks at a time; results are always processed in document order, so the output doesn't depend on it) and parse the JSON reply (see Extraction contract). If the reply isn't valid JSON, retry once with the parser error appended; if it still fails, log the chunk as failed and move on. Replies are cached on disk by a hash of (file content, chunk text, model, prompt version), so reruns and `--resume` don't pay twice.
 4. **Merge.** Combine results across chunks and documents. Elements merge when they have the same ArchiMate type and the same normalized name (case, whitespace, and punctuation folded, then the alias list applied). Provenance from every source is kept. Relationships merge on (type, source, target).
 5. **Validate.** Apply the rules in Validation rules. Failures drop or downgrade a claim and are always written to the review file, never silently discarded.
 6. **Write.** Produce the exchange XML and the review file in `--out`.
@@ -216,7 +227,7 @@ archimport/
   load_pdf.py        # pdfplumber -> text blocks with page/table locations
   load_docx.py       # python-docx -> text blocks with heading-path/table locations
   chunk.py           # packs blocks into chunks under CHUNK_CHARS
-  llm.py             # one function: chat(messages) -> str, OpenAI-compatible HTTP via urllib
+  llm.py             # one function: chat(messages) -> str; Anthropic Messages or OpenAI-compatible chat via urllib
   extract.py         # builds the prompt, calls llm, parses JSON, retries once, caches replies
   merge.py           # name normalization, alias list, de-duplication
   validate.py        # the rules above
@@ -230,14 +241,14 @@ tests/
 requirements.txt     # pdfplumber, python-docx
 ```
 
-`llm.py` is the only place that knows about the model endpoint, so supporting a provider with a different API later means changing one file.
+`llm.py` is the only place that knows about the model endpoint, so supporting another provider's API means changing one file.
 
 ## Acceptance criteria
 
 The minimal version is done when all of these pass on a sample set of real documents:
 
 - [ ] Runs locally with Python 3.11+ and only `pdfplumber` and `python-docx` installed
-- [ ] Switching `LLM_BASE_URL` and `LLM_MODEL` between two OpenAI-compatible servers needs no code change
+- [ ] Switching between Anthropic, OpenAI and an OpenAI-compatible local server needs no code change, only environment variables
 - [ ] Missing required environment variables stop the run with a clear message and exit code `1`
 - [ ] Text PDFs and `.docx` files load with correct page or heading-path locations; tables come through as rows
 - [ ] Pages with no extractable text are logged as skipped
@@ -251,8 +262,9 @@ The minimal version is done when all of these pass on a sample set of real docum
 
 ## Open questions
 
-- [ ] Which local model server and model will be used first? Extraction quality varies a lot; a quick comparison on 3 to 5 documents is worth doing before tuning prompts.
-- [ ] Is a context window of at least 16k tokens available? If not, lower `CHUNK_CHARS`.
+- [ ] Which provider and model will be used first (for example `claude-sonnet-5-5` vs. `claude-opus-5-5`, or an OpenAI model)? Extraction quality and cost vary a lot; a quick comparison on 3 to 5 documents is worth doing before tuning prompts.
+- [ ] Are the documents approved for sending to a hosted provider, or must some stay on a local model?
+- [ ] If a local model is used: is a context window of at least 16k tokens available? If not, lower `CHUNK_CHARS`.
 - [ ] Are any of the PDFs scanned? If so, OCR becomes a version 2 item.
 - [ ] Should baseline, transition, and target states come in version 2, or is a single current-state model enough to start?
 - [ ] Which document-level metadata (owner, approval date, version) should be copied onto elements as properties?

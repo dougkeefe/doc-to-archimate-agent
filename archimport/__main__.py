@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 
 from . import __version__, llm
 from .chunk import chunk_blocks
@@ -96,6 +98,55 @@ def _print_plan(loaded: list[tuple[LoadedDoc, list[Chunk]]], file_records: list[
             out.write(f"{rec['file']}: FAILED ({rec['error']})\n")
 
 
+class _NotSent(Exception):
+    """The chunk was not sent because the LLM endpoint kept being unreachable."""
+
+
+def _error_message(error: Exception) -> str:
+    if isinstance(error, (ExtractError, _NotSent)):
+        return str(error)
+    return f"unexpected error: {type(error).__name__}: {error}"
+
+
+def _extract_all(
+    extractor: Extractor, chunks: list[Chunk], concurrency: int, label: Callable[[Chunk], str]
+) -> list[tuple[dict | None, Exception | None]]:
+    """Run extractor.extract on every chunk, up to ``concurrency`` at a time.
+
+    Returns (reply, error) per chunk, in chunk order, so the rest of the run is deterministic.
+    After MAX_UNREACHABLE unreachable errors in a row, chunks not yet started are not sent.
+    """
+    abort = threading.Event()
+    lock = threading.Lock()
+    streak = done = 0
+
+    def work(chunk: Chunk) -> tuple[dict | None, Exception | None]:
+        nonlocal streak, done
+        if abort.is_set():
+            return None, _NotSent("not sent: LLM endpoint unreachable")
+        try:
+            reply, error = extractor.extract(chunk), None
+        except Exception as e:  # one bad chunk must not stop the run
+            reply, error = None, e
+            log.error("%s failed: %s", label(chunk), _error_message(e))
+        with lock:
+            done += 1
+            if isinstance(error, ExtractError) and error.unreachable:
+                streak += 1
+                if streak >= MAX_UNREACHABLE:
+                    abort.set()
+            else:
+                streak = 0
+            if error is None:
+                log.info("%s: reply received (%d/%d chunks done)", label(chunk), done, len(chunks))
+        return reply, error
+
+    if concurrency <= 1 or len(chunks) <= 1:
+        return [work(c) for c in chunks]
+    with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="llm") as pool:
+        return list(pool.map(work, chunks))
+
+
 def run(args: argparse.Namespace, env: Mapping[str, str] | None = None) -> int:
     started = time.monotonic()
     started_at = datetime.now(timezone.utc)
@@ -153,28 +204,26 @@ def run(args: argparse.Namespace, env: Mapping[str, str] | None = None) -> int:
     removed: list[Claim] = []
     failures: list[ChunkFailure] = []
     ok_chunks = 0
-    unreachable_streak = 0
     records_by_name = {r["file"]: r for r in file_records}
     llm_requests_before = llm.stats["requests"]
+    fallback_before = llm.stats["fallback_replies"]
 
-    for chunk in all_chunks:
-        label = f"{chunk.file} chunk {chunk.index + 1}/{records_by_name[chunk.file]['chunks']}"
-        if unreachable_streak >= MAX_UNREACHABLE:
-            failures.append(ChunkFailure(chunk.file, chunk.index, chunk.locations, "not sent: LLM endpoint unreachable"))
+    def label_of(chunk: Chunk) -> str:
+        return f"{chunk.file} chunk {chunk.index + 1}/{records_by_name[chunk.file]['chunks']}"
+
+    replies = _extract_all(extractor, all_chunks, cfg.concurrency, label_of)
+    for chunk, (raw, error) in zip(all_chunks, replies):
+        label = label_of(chunk)
+        if error is None:
+            try:
+                elements, relationships, dropped = validate_chunk(raw, chunk)
+            except Exception as e:  # one bad reply must not stop the run
+                error = e
+                log.error("%s failed: %s", label, _error_message(e))
+        if error is not None:
+            failures.append(ChunkFailure(chunk.file, chunk.index, chunk.locations, _error_message(error)))
             records_by_name[chunk.file]["failed_chunks"] += 1
             continue
-        try:
-            raw = extractor.extract(chunk)
-            elements, relationships, dropped = validate_chunk(raw, chunk)
-        except Exception as e:  # one bad chunk (or reply) must not stop the run
-            error = str(e) if isinstance(e, ExtractError) else f"unexpected error: {type(e).__name__}: {e}"
-            log.error("%s failed: %s", label, error)
-            failures.append(ChunkFailure(chunk.file, chunk.index, chunk.locations, error))
-            records_by_name[chunk.file]["failed_chunks"] += 1
-            unreachable = isinstance(e, ExtractError) and e.unreachable
-            unreachable_streak = unreachable_streak + 1 if unreachable else 0
-            continue
-        unreachable_streak = 0
         ok_chunks += 1
         log.info("%s: %d elements, %d relationships, %d removed", label, len(elements), len(relationships), len(dropped))
         chunk_results.append((elements, relationships))
@@ -212,10 +261,12 @@ def run(args: argparse.Namespace, env: Mapping[str, str] | None = None) -> int:
     run_log = {
         "tool_version": __version__,
         "model_name": args.model_name,
+        "llm_provider": cfg.provider,
         "llm_model": cfg.model,
         "llm_base_url": redact_url(cfg.base_url),
         "prompt_version": PROMPT_VERSION,
         "chunk_chars": cfg.chunk_chars,
+        "concurrency": cfg.concurrency,
         "started_at": started_at.isoformat(timespec="seconds"),
         "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "duration_s": round(time.monotonic() - started, 2),
@@ -230,6 +281,7 @@ def run(args: argparse.Namespace, env: Mapping[str, str] | None = None) -> int:
             "cache_hits": extractor.cache_hits,
             "llm_calls": extractor.llm_calls,
             "http_requests": llm.stats["requests"] - llm_requests_before,
+            "fallback_replies": llm.stats["fallback_replies"] - fallback_before,
             "skipped_pages": sum(len(r["skipped_pages"]) for r in file_records),
             "elements": len(model.elements),
             "relationships": len(model.relationships),

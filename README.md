@@ -1,6 +1,6 @@
 # archimport
 
-A local command-line tool that reads PDF and Word architecture documents and writes an
+A command-line tool that reads PDF and Word architecture documents and writes an
 ArchiMate 3.2 model in the Open Group exchange format. Every element and relationship carries
 provenance (file, location, verbatim excerpt) and the status `proposed`, ready for a person to
 review. See [docs/spec.md](docs/spec.md) for the full specification and
@@ -18,12 +18,29 @@ pip install -r requirements-dev.txt      # + pytest, lxml (tests only)
 
 ## Run
 
-```bash
-export LLM_BASE_URL=http://localhost:11434/v1   # any OpenAI-compatible server (Ollama, LM Studio, vLLM, llama.cpp, gateway)
-export LLM_MODEL=llama3.1:70b
+Pick one LLM. A hosted model is the expected setup; a local server also works.
 
-python -m archimport ./docs --out ./out --model-name "Order-to-Cash"
+```bash
+# Anthropic (model defaults to claude-sonnet-5-5)
+export ANTHROPIC_API_KEY=...
+
+# OpenAI
+export OPENAI_API_KEY=...
+export LLM_MODEL=<model id>
+
+# Any OpenAI-compatible server (Ollama, LM Studio, vLLM, llama.cpp, an internal gateway)
+export LLM_BASE_URL=http://localhost:11434/v1
+export LLM_MODEL=llama3.1:70b
 ```
+
+Then:
+
+```bash
+LLM_CONCURRENCY=4 python -m archimport ./docs --out ./out --model-name "Order-to-Cash"
+```
+
+With a hosted provider, the document text is sent to that provider. Check the documents are
+approved for it first.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -35,9 +52,27 @@ python -m archimport ./docs --out ./out --model-name "Order-to-Cash"
 | `--resume` | off | Prints how many chunks are cached vs. to send. Cached replies are always reused, so a rerun never pays twice |
 | `--no-cache` | off | Ignore cached replies and call the LLM for every chunk |
 
-Environment variables: `LLM_BASE_URL` and `LLM_MODEL` (required), `LLM_API_KEY`,
-`LLM_TEMPERATURE` (0), `LLM_TIMEOUT_S` (120), `LLM_JSON_MODE` (true), `CHUNK_CHARS` (12000).
-The API key is never logged or written to any output.
+Environment variables:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LLM_PROVIDER` | inferred | `anthropic`, `openai` or `openai-compatible`. If unset: `LLM_BASE_URL` set → `openai-compatible`, else `ANTHROPIC_API_KEY` → `anthropic`, else `OPENAI_API_KEY` → `openai` |
+| `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | none | Key for the hosted provider (`LLM_API_KEY` overrides it) |
+| `LLM_API_KEY` | none | Key for any provider, e.g. a gateway token |
+| `LLM_BASE_URL` | provider's API | Required for `openai-compatible`; optional override (a proxy) for the others |
+| `LLM_MODEL` | `claude-sonnet-5-5` for Anthropic | Required for `openai` and `openai-compatible` |
+| `LLM_CONCURRENCY` | `1` | Chunks sent at the same time (1 to 32). Output is the same at any setting |
+| `LLM_TIMEOUT_S` | `300` | Seconds to wait for one reply |
+| `LLM_MAX_TOKENS` | `16000` | Reply size limit (Anthropic) |
+| `LLM_EFFORT` | model default | `low` … `max` (Anthropic) |
+| `LLM_TEMPERATURE` | `0` | OpenAI-style APIs; dropped automatically if the model rejects it. Not sent to Anthropic |
+| `LLM_JSON_MODE` | `true` | OpenAI-style APIs: request JSON output when supported |
+| `CHUNK_CHARS` | `12000` | Characters per chunk |
+
+The API key is never logged or written to any output. Rate limits (429) and server errors are
+retried up to four times, honouring `Retry-After`. On Anthropic, a chunk the model declines is
+re-run on a fallback model by the API (server-side refusal fallback); `run.json` counts these
+as `fallback_replies`.
 
 Exit codes: `0` success, `1` configuration error, `2` some documents or chunks failed (the rest
 are still written), `3` nothing could be processed.
@@ -48,7 +83,7 @@ are still written), `3` nothing could be processed.
 | --- | --- |
 | `model.xml` | Elements and relationships (no views) with `status`, `basis`, `confidence`, `source`, `excerpt` and, for inferred claims, `rationale` properties. Identifiers are deterministic. |
 | `review.csv` | One row per claim (`kept`, `downgraded`, `removed`) and per failed chunk (`chunk_failed`), with reasons |
-| `run.json` | Files, chunks, cache hits, LLM calls, failures, skipped pages, model and prompt version, timing |
+| `run.json` | Files, chunks, cache hits, LLM calls, failures, skipped pages, provider, model and prompt version, timing |
 | `.cache/` | Cached LLM replies, keyed by file content, chunk text, model and prompt version |
 
 Import `model.xml` into Archi with *File → Import → Open Exchange XML Model*.
@@ -56,8 +91,8 @@ Import `model.xml` into Archi with *File → Import → Open Exchange XML Model*
 ## Development
 
 ```bash
-pytest                       # unit + end-to-end tests against a fake OpenAI-compatible server
-pytest -m live               # also runs against the real server in LLM_BASE_URL / LLM_MODEL
+pytest                       # unit + end-to-end tests against a fake LLM server (no network)
+pytest -m live               # also runs against the real LLM configured in the environment (costs money on hosted APIs)
 xmllint --noout --schema tests/xsd/archimate3_Model.xsd out/model.xml
 ```
 
@@ -74,4 +109,5 @@ xmllint --noout --schema tests/xsd/archimate3_Model.xsd out/model.xml
   ```
 - **Prompt changes.** Add `archimport/prompts/extract_v2.txt` and bump `PROMPT_VERSION` in
   `archimport/extract.py`; the cache key includes it, so old replies are not reused.
-- **Another LLM API.** Only `archimport/llm.py` knows about the endpoint.
+- **Another LLM API.** Only `archimport/llm.py` knows about the endpoint. It speaks the Anthropic
+  Messages API and the OpenAI chat API over `urllib`, with no provider SDKs.

@@ -1,4 +1,4 @@
-"""End-to-end: the CLI against the sample documents and a fake OpenAI-compatible server."""
+"""End-to-end: the CLI against the sample documents and a fake LLM server (OpenAI and Anthropic APIs)."""
 
 import csv
 import json
@@ -105,6 +105,7 @@ def test_full_run(fake, tmp_path):
     run = json.loads((tmp_path / "run.json").read_text())
     assert run["exit_code"] == 0 and run["prompt_version"] == "extract_v1"
     assert run["llm_model"] == "fake-model" and run["model_name"] == "Order-to-Cash"
+    assert run["llm_provider"] == "openai-compatible" and run["concurrency"] == 1
     assert run["totals"]["llm_calls"] == 2 and run["totals"]["chunks"] == 2
     assert run["totals"]["skipped_pages"] == 1
     pdf = next(f for f in run["files"] if f["file"] == "Billing Overview.pdf")
@@ -191,3 +192,47 @@ def test_api_key_not_written(fake, tmp_path):
     for f in tmp_path.rglob("*"):
         if f.is_file():
             assert b"s3cret-token" not in f.read_bytes(), f
+
+
+def test_anthropic_provider_full_run(fake, tmp_path):
+    env = {"LLM_PROVIDER": "anthropic", "LLM_BASE_URL": fake.base_url, "ANTHROPIC_API_KEY": "sk-ant-s3cret"}
+    assert main([str(SAMPLES), "--out", str(tmp_path)], env=env) == 0
+    assert fake.paths == ["/v1/messages", "/v1/messages"]
+    etree.XMLSchema(etree.parse(str(XSD))).assertValid(etree.parse(str(tmp_path / "model.xml")))
+    run = json.loads((tmp_path / "run.json").read_text())
+    assert (run["llm_provider"], run["llm_model"]) == ("anthropic", "claude-sonnet-5-5")
+    assert run["totals"]["chunks_ok"] == 2 and run["totals"]["fallback_replies"] == 0
+    for f in tmp_path.rglob("*"):
+        if f.is_file():
+            assert b"sk-ant-s3cret" not in f.read_bytes(), f
+
+
+def _many_docs(root):
+    """Four copies of each sample (8 chunks; copies share cache keys, so writes collide)."""
+    for i in range(4):
+        shutil.copytree(SAMPLES, root / f"set{i}")
+    return root
+
+
+def test_concurrency_gives_identical_output(fake, tmp_path):
+    docs = _many_docs(tmp_path / "docs")
+    outputs = []
+    for n in ("1", "4"):
+        out = tmp_path / f"out{n}"
+        env = env_for(fake, LLM_CONCURRENCY=n)
+        assert main([str(docs), "--out", str(out), "--model-name", "M"], env=env) == 0
+        outputs.append(((out / "model.xml").read_bytes(), (out / "review.csv").read_bytes()))
+        totals = json.loads((out / "run.json").read_text())["totals"]
+        assert totals["chunks_ok"] == 8 and totals["llm_calls"] + totals["cache_hits"] == 8
+        assert not list((out / ".cache").glob("*.tmp"))
+    assert outputs[0] == outputs[1]
+
+
+def test_unreachable_server_stops_sending_with_concurrency(tmp_path, monkeypatch):
+    monkeypatch.setattr("archimport.__main__.MAX_UNREACHABLE", 1)
+    docs = _many_docs(tmp_path / "docs")
+    env = {"LLM_BASE_URL": "http://127.0.0.1:9/v1", "LLM_MODEL": "m", "LLM_TIMEOUT_S": "2", "LLM_CONCURRENCY": "2"}
+    assert main([str(docs), "--out", str(tmp_path / "out")], env=env) == 3
+    errors = [f["error"] for f in json.loads((tmp_path / "out" / "run.json").read_text())["failed_chunks"]]
+    assert len(errors) == 8
+    assert errors.count("not sent: LLM endpoint unreachable") >= 5

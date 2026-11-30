@@ -132,3 +132,29 @@ requirements.txt  requirements-dev.txt  pyproject.toml  README.md
 - Rerun, then compare `diff` of the two `model.xml` files and check `run.json` shows `llm_calls: 0`.
 - Manual check: import `out/model.xml` into Archi (File → Import → Open Exchange XML Model) and confirm the properties are present.
 - Real-document acceptance waits until the user adds samples and chooses a model server. That also answers the spec's open questions about the model and the 16k context window.
+
+## Addendum: hosted providers (Anthropic, OpenAI) and parallel chunks
+
+The first version assumed a local OpenAI-compatible server. The expected setup is now a hosted
+foundation model, with local servers kept as an option. Still stdlib HTTP only, no SDKs.
+
+- **`config.py`**: `LLM_PROVIDER` (`anthropic` | `openai` | `openai-compatible`), inferred when
+  unset (`LLM_BASE_URL` → `openai-compatible`, else `ANTHROPIC_API_KEY` → `anthropic`, else
+  `OPENAI_API_KEY` → `openai`). Hosted providers get a default base URL and read their own key
+  variable. Anthropic's model defaults to `claude-sonnet-5-5`. New `LLM_MAX_TOKENS`,
+  `LLM_EFFORT` and `LLM_CONCURRENCY`; the `LLM_TIMEOUT_S` default rises to 300.
+- **`llm.py`**: `chat()` routes by provider.
+  - Anthropic: `POST /messages` with `anthropic-version: 2026-10-21`, a separate `system`,
+    top-level `cache_control` for the fixed system prompt, and server-side refusal fallbacks
+    (`fallbacks: "default"`). No `temperature`, since this API version rejects it.
+    `stop_reason` `refusal` and `max_tokens` are reported as errors.
+  - OpenAI-style: as before, but an optional parameter the server rejects (`response_format`,
+    `temperature`) is dropped and remembered.
+  - Both: 429 and 5xx are retried up to four times, honouring `Retry-After`.
+  - Structured outputs aren't used, because the free-form `properties` map can't be expressed
+    with `additionalProperties: false`.
+- **`__main__.py`**: chunks are extracted on a thread pool of `LLM_CONCURRENCY` workers.
+  Results are processed in chunk order, so `model.xml` is byte-identical at any concurrency.
+  The unreachable-endpoint stop uses a shared counter and event.
+- **Tests**: the fake server also serves `/v1/messages`. New tests cover provider inference,
+  the Anthropic request and reply handling, retries, and identical output at concurrency 1 and 4.

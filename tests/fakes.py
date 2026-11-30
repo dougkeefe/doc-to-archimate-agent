@@ -1,4 +1,4 @@
-"""An in-process fake OpenAI-compatible server, plus scripted replies for the sample documents."""
+"""An in-process fake LLM server (OpenAI chat and Anthropic Messages), plus scripted sample replies."""
 
 from __future__ import annotations
 
@@ -7,35 +7,70 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-Responder = Callable[[dict], "tuple[int, str]"]
+# A responder gets the request body and returns (status, text) or (status, text, headers).
+Responder = Callable[[dict], tuple]
+
+PATHS = ("/v1/chat/completions", "/v1/messages")
 
 
 def completion(content: str) -> tuple[int, str]:
+    """An OpenAI chat reply. Served on /v1/messages it is translated into an Anthropic reply."""
     return 200, json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]})
 
 
+def message(text: str, stop_reason: str = "end_turn", *, thinking: bool = False, **extra) -> tuple[int, str]:
+    """An Anthropic Messages reply."""
+    content = [{"type": "thinking", "thinking": "", "signature": "sig"}] if thinking else []
+    if text:
+        content.append({"type": "text", "text": text})
+    body = {"id": "msg_1", "type": "message", "role": "assistant", "model": "fake-model",
+            "content": content, "stop_reason": stop_reason, "usage": {"input_tokens": 1, "output_tokens": 1}}
+    return 200, json.dumps({**body, **extra})
+
+
+def _as_anthropic(text: str) -> str:
+    """Translate an OpenAI completion body into an Anthropic message; leave anything else alone."""
+    try:
+        data = json.loads(text)
+        content = data["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return text
+    return message(content)[1]
+
+
 class FakeLLM:
-    """Serves POST /v1/chat/completions; records every request (body and headers)."""
+    """Serves POST /v1/chat/completions and /v1/messages; records every request (body, headers, path)."""
 
     def __init__(self, responder: Responder):
         self.responder = responder
+        self.lock = threading.Lock()
         self.requests: list[dict] = []
         self.headers: list[dict] = []
+        self.paths: list[str] = []
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length) or b"{}")
-                fake.requests.append(body)
-                fake.headers.append(dict(self.headers))
-                if self.path != "/v1/chat/completions":
+                with fake.lock:
+                    fake.requests.append(body)
+                    fake.headers.append(dict(self.headers))
+                    fake.paths.append(self.path)
+                extra_headers: dict = {}
+                if self.path not in PATHS:
                     status, text = 404, "not found"
                 else:
-                    status, text = fake.responder(body)
+                    reply = fake.responder(body)
+                    status, text = reply[0], reply[1]
+                    extra_headers = reply[2] if len(reply) > 2 else {}
+                    if self.path == "/v1/messages" and status == 200:
+                        text = _as_anthropic(text)
                 data = text.encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -63,13 +98,15 @@ class FakeLLM:
         self.server.server_close()
 
 
-def sequence(*replies: tuple[int, str]) -> Responder:
+def sequence(*replies: tuple) -> Responder:
     """Return the given replies in order, repeating the last one."""
     state = {"i": 0}
+    lock = threading.Lock()
 
-    def responder(_body: dict) -> tuple[int, str]:
-        reply = replies[min(state["i"], len(replies) - 1)]
-        state["i"] += 1
+    def responder(_body: dict) -> tuple:
+        with lock:
+            reply = replies[min(state["i"], len(replies) - 1)]
+            state["i"] += 1
         return reply
 
     return responder
