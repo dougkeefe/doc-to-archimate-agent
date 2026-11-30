@@ -217,8 +217,10 @@ def _extract_documents(extractor: Extractor, loaded: list[tuple[LoadedDoc, list[
         for name, (doc, chunks, size) in pending.items():
             results = [replies[id(c)] for c in chunks]
             truncated = any(isinstance(e, ExtractError) and e.truncated for _, e in results)
-            if truncated and attempt < MAX_HALVINGS and size // 2 >= MIN_CHUNK_CHARS:
-                size //= 2
+            # Halve what was actually sent: halving the configured limit could leave the
+            # document in one identical chunk and pay for the same cut-off reply again.
+            size = min(size, max(len(c.text) for c in chunks)) // 2
+            if truncated and attempt < MAX_HALVINGS and size >= MIN_CHUNK_CHARS:
                 log.warning("%s: a reply was cut off at the output limit; retrying in smaller parts", name)
                 retry[name] = (doc, chunk_blocks(doc, size), size)
                 records[name]["chunks"] = len(retry[name][1])
@@ -269,18 +271,22 @@ def _update_ledger(ledger: dict, loaded: list[tuple[LoadedDoc, list[Chunk]]],
         chunks, results = extracted[doc.name]
         groups, removed, failures = _validate_document(chunks, results, lambda c: f"{c.file} chunk {c.index + 1}")
         rec = records[doc.name]
+        previous = ledger["documents"].get(doc.name)
         rec["failed_chunks"] = len(failures)
         ok += len(groups)
         all_failures.extend(failures)
         if failures:
             rec["status"] = "partial" if groups else "failed"
             rec["error"] = None if groups else "all chunks failed"
-            if doc.name in ledger["documents"]:
+            if previous:
                 log.warning("%s: import had failures; keeping the previous import of this document", doc.name)
                 rec["kept_previous_import"] = True
                 continue
+        if previous and previous.get("path") not in (None, rec["path"]) and previous["sha"] != doc.sha:
+            log.warning("%s (%s) replaces the different document of the same name imported from %s",
+                        doc.name, rec["path"], previous["path"])
         ledger["documents"][doc.name] = store.document_entry(
-            doc.sha, store.snapshot(groups), removed, failures, doc.skipped_pages, now)
+            doc.sha, store.snapshot(groups), removed, failures, doc.skipped_pages, now, path=rec["path"])
     return ok, all_failures
 
 
@@ -357,6 +363,8 @@ def run(args: argparse.Namespace, env: Mapping[str, str] | None = None) -> int:
     extracted = _extract_documents(extractor, loaded, cfg, records)
     ok_chunks, new_failures = _update_ledger(ledger, loaded, extracted, records)
     model, claims, failures = _rebuild(ledger, aliases)
+    # Failures of a re-import whose previous version was kept aren't in the ledger (E10)
+    failures += [f for f in new_failures if records[f.file].get("kept_previous_import")]
 
     exit_code = _exit_code(ok_chunks, file_records)
     write_model_xml(model, paths.xml, ledger["model_name"])

@@ -136,10 +136,11 @@ def _claim_from_dict(data: dict) -> Claim:
 
 
 def document_entry(sha: str, groups: list[Group], removed: list[Claim], failures: list[ChunkFailure],
-                   skipped_pages: list[str], imported_at: str) -> dict:
+                   skipped_pages: list[str], imported_at: str, path: str | None = None) -> dict:
     """A ledger entry. Call it before merging: merge sets model_id and adds conflict reasons."""
     return {
         "sha": sha,
+        "path": path,
         "imported_at": imported_at,
         "skipped_pages": list(skipped_pages),
         "groups": [{"elements": [_claim_to_dict(c) for c in els], "relationships": [_claim_to_dict(c) for c in rels]}

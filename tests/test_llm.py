@@ -297,3 +297,27 @@ def test_list_models():
         fake.models = ["b-model", "a-model"]
         assert llm.list_models(cfg(fake)) == ["a-model", "b-model"]
     assert fake.paths == ["/v1/models"]
+
+
+def test_transient_stream_error_is_retried(sleeps):
+    broken = ('event: message_start\ndata: {"type": "message_start", "message": {"model": "m", "usage": {}}}\n\n'
+              'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n')
+    with FakeLLM(sequence((200, broken), message("ok"))) as fake:
+        assert llm.chat(MESSAGES, acfg(fake)) == "ok"
+    assert fake.calls == 2 and len(sleeps) == 1
+
+
+def test_transient_stream_error_gives_up_after_max_retries():
+    broken = 'data: {"error": {"type": "server_error", "message": "boom"}}\n\n'
+    with FakeLLM(sequence((200, broken))) as fake:
+        with pytest.raises(llm.LLMError, match="boom"):
+            llm.chat(MESSAGES, ocfg(fake))
+    assert fake.calls == 1 + llm.MAX_RETRIES
+
+
+def test_permanent_stream_error_is_not_retried():
+    broken = 'event: error\ndata: {"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}}\n\n'
+    with FakeLLM(sequence((200, broken))) as fake:
+        with pytest.raises(llm.LLMError, match="bad"):
+            llm.chat(MESSAGES, acfg(fake))
+    assert fake.calls == 1

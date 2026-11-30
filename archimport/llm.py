@@ -51,10 +51,12 @@ class LLMError(Exception):
     off at the output limit (the caller can retry with less input).
     """
 
-    def __init__(self, message: str, *, unreachable: bool = False, truncated: bool = False):
+    def __init__(self, message: str, *, unreachable: bool = False, truncated: bool = False,
+                 transient: bool = False):
         super().__init__(message)
         self.unreachable = unreachable
         self.truncated = truncated
+        self.transient = transient  # a streamed reply broke off with a temporary server error
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -180,6 +182,30 @@ def chat(messages: list[dict], cfg: Config) -> str:
 # ---------------------------------------------------------------- OpenAI / OpenAI-compatible
 
 
+# Error types a stream can end with that are worth retrying (Anthropic, OpenAI).
+_TRANSIENT_STREAM_ERRORS = {"overloaded_error", "api_error", "rate_limit_error", "server_error"}
+
+
+def _stream_error(data: str) -> LLMError:
+    """An ``error`` event inside a streamed reply."""
+    try:
+        kind = json.loads(data)["error"].get("type")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        kind = None
+    return LLMError(f"LLM server error during the reply: {_error_text(data)}",
+                    transient=kind in _TRANSIENT_STREAM_ERRORS)
+
+
+def _retry_stream(error: LLMError, attempt: int) -> bool:
+    """Wait and return True if a broken stream should be sent again (same budget as HTTP retries)."""
+    if not error.transient or attempt >= MAX_RETRIES:
+        return False
+    wait = 2.0 ** (attempt + 1) + random.uniform(0, 1)
+    log.warning("%s; retry %d/%d in %.0fs", error, attempt + 1, MAX_RETRIES, wait)
+    _sleep(wait)
+    return True
+
+
 def _is_json(text: str) -> bool:
     return text.lstrip().startswith("{")
 
@@ -224,13 +250,26 @@ def _openai_stream_to_completion(text: str) -> str:
         except ValueError:
             raise LLMError(f"unexpected streamed response from LLM server: {data[:300]}") from None
         if isinstance(event, dict) and event.get("error"):
-            raise LLMError(f"LLM server error during the reply: {_error_text(data)}")
+            raise _stream_error(data)
         for choice in (event.get("choices") or []) if isinstance(event, dict) else []:
             delta = choice.get("delta") or {}
             if isinstance(delta.get("content"), str):
                 parts.append(delta["content"])
             finish = choice.get("finish_reason") or finish
     return json.dumps({"choices": [{"message": {"content": "".join(parts)}, "finish_reason": finish}]})
+
+
+def _openai_body(messages: list[dict], cfg: Config, stream: bool) -> dict:
+    body: dict = {"model": cfg.model, "messages": messages}
+    if stream:
+        body["stream"] = True
+    # Optional parameters: dropped (and remembered) if the server rejects them. OpenAI's
+    # reasoning models, for example, accept only the default temperature.
+    if not _unsupported(cfg, "temperature"):
+        body["temperature"] = cfg.temperature
+    if cfg.json_mode and not _unsupported(cfg, "response_format"):
+        body["response_format"] = {"type": "json_object"}
+    return body
 
 
 def _chat_openai(messages: list[dict], cfg: Config) -> str:
@@ -240,17 +279,9 @@ def _chat_openai(messages: list[dict], cfg: Config) -> str:
         headers["Authorization"] = f"Bearer {cfg.api_key}"
 
     stream = cfg.provider == "openai"  # long whole-document replies; local servers stay simple
+    stream_retries = 0
     while True:
-        body: dict = {"model": cfg.model, "messages": messages}
-        if stream:
-            body["stream"] = True
-        # Optional parameters: dropped (and remembered) if the server rejects them. OpenAI's
-        # reasoning models, for example, accept only the default temperature.
-        if not _unsupported(cfg, "temperature"):
-            body["temperature"] = cfg.temperature
-        if cfg.json_mode and not _unsupported(cfg, "response_format"):
-            body["response_format"] = {"type": "json_object"}
-
+        body = _openai_body(messages, cfg, stream)
         status, text = _send(url, body, headers, cfg)
         retried = False
         for param in ("response_format", "temperature"):
@@ -264,7 +295,13 @@ def _chat_openai(messages: list[dict], cfg: Config) -> str:
         if status != 200:
             raise _http_error(status, text)
         if stream and not _is_json(text):  # a gateway may ignore "stream" and answer in one piece
-            text = _openai_stream_to_completion(text)
+            try:
+                text = _openai_stream_to_completion(text)
+            except LLMError as e:
+                if _retry_stream(e, stream_retries):
+                    stream_retries += 1
+                    continue
+                raise
 
         try:
             choice = json.loads(text)["choices"][0]
@@ -345,7 +382,7 @@ def _anthropic_stream_to_message(text: str) -> str:
             raise LLMError(f"unexpected streamed response from LLM server: {data[:300]}") from None
         kind = event.get("type") if isinstance(event, dict) else None
         if kind == "error":
-            raise LLMError(f"LLM server error during the reply: {_error_text(data)}")
+            raise _stream_error(data)
         if kind == "message_start" and isinstance(event.get("message"), dict):
             message["model"] = event["message"].get("model")
             message["usage"].update(event["message"].get("usage") or {})
@@ -371,6 +408,7 @@ def _chat_anthropic(messages: list[dict], cfg: Config) -> str:
         log.warning("LLM_TEMPERATURE is ignored for Anthropic models (the Messages API no longer accepts it)")
 
     url = f"{cfg.base_url}/messages"
+    stream_retries = 0
     while True:
         headers, body = _anthropic_request(messages, cfg)
         status, text = _send(url, body, headers, cfg)
@@ -380,4 +418,11 @@ def _chat_anthropic(messages: list[dict], cfg: Config) -> str:
             continue
         if status != 200:
             raise _http_error(status, text)
-        return _anthropic_text(text if _is_json(text) else _anthropic_stream_to_message(text), cfg)
+        try:
+            message = text if _is_json(text) else _anthropic_stream_to_message(text)
+        except LLMError as e:
+            if _retry_stream(e, stream_retries):
+                stream_retries += 1
+                continue
+            raise
+        return _anthropic_text(message, cfg)

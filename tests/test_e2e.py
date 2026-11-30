@@ -255,21 +255,32 @@ def test_archi_edit_is_backed_up(fake, tmp_path):
 
 
 def test_truncated_reply_is_retried_in_smaller_parts(tmp_path):
+    """A cut-off reply splits the document; the retry must never resend an identical request."""
+    from docx import Document
+
+    doc_path = tmp_path / "in" / "big.docx"
+    doc_path.parent.mkdir()
+    d = Document()
+    for i in range(6):
+        d.add_heading(f"{i + 1} Section", level=1)
+        d.add_paragraph(f"Section {i + 1} describes the Order Service in detail. " * 8)
+    d.save(doc_path)
+
     seen = []
 
     def responder(body):
-        text = body["messages"][-1]["content"]
-        seen.append(len(text))
+        seen.append(body["messages"][-1]["content"])
         if len(seen) == 1:  # the whole document at once: cut off at the output limit
             return 200, json.dumps({"choices": [{"message": {"content": '{"elements": ['},
                                                  "finish_reason": "length"}]})
-        return sample_responder(body)
+        return completion('{"elements": [], "relationships": []}')
 
-    with FakeLLM(responder) as f:
-        env = env_for(f, CHUNK_CHARS="1200")  # the 652-char docx fits in one chunk
-        assert main([str(DOCX), "T", "--home", str(tmp_path)], env=env) == 0
-    assert len(seen) >= 3 and max(seen[1:]) < seen[0]
-    assert read_run(tmp_path, "t")["files"][0]["chunks"] >= 2
+    with FakeLLM(responder) as f:  # default CHUNK_CHARS (12000) is far larger than the document
+        assert main([str(doc_path), "T", "--home", str(tmp_path / "home")], env=env_for(f)) == 0
+    assert len(seen) >= 3
+    assert seen[0] not in seen[1:]  # no identical (paid-for-twice) retry
+    assert max(map(len, seen[1:])) < len(seen[0])
+    assert read_run(tmp_path / "home", "t")["files"][0]["chunks"] >= 2
 
 
 # ---------------------------------------------------------------- failures
@@ -409,3 +420,45 @@ def test_entry_points_run(command, tmp_path):
                             cwd=repo, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}, timeout=60)
     assert result.returncode == 0, result.stderr
     assert "model: Demo" in result.stdout and "Billing Overview.pdf: 3 blocks, 1 chunks" in result.stdout
+
+
+# ---------------------------------------------------------------- review fixes (shipped with the incremental model)
+
+
+def test_failed_reimport_failures_are_in_the_review(fake, tmp_path):
+    """E10: a re-import that failed (old version kept) must still show its failure in the review CSV."""
+    assert run_cli(fake, tmp_path) == 0
+    with FakeLLM(lambda body: completion("I cannot do that.")) as broken:
+        run_cli(broken, tmp_path, str(DOCX), "Order-to-Cash", "--no-cache")
+    failed = [r for r in read_review(tmp_path) if r["status"] == "chunk_failed"]
+    assert [r["file"] for r in failed] == [DOCX.name]
+
+
+def test_same_name_different_document_warns(fake, tmp_path, caplog):
+    other = tmp_path / "elsewhere" / DOCX.name
+    other.parent.mkdir()
+    from docx import Document
+    d = Document()
+    d.add_paragraph("A completely different design document.")
+    d.save(other)
+    assert run_cli(fake, tmp_path, str(DOCX), "M") == 0
+    caplog.clear()
+    assert run_cli(fake, tmp_path, str(other), "M") == 0
+    assert "replaces the different document of the same name" in caplog.text
+    assert str(DOCX.resolve()) in caplog.text  # names the document it replaces
+
+
+def test_failed_reimport_under_the_same_name_does_not_claim_to_replace(fake, tmp_path, caplog):
+    from docx import Document
+
+    other = tmp_path / "elsewhere" / DOCX.name
+    other.parent.mkdir()
+    d = Document()
+    d.add_paragraph("A completely different design document.")
+    d.save(other)
+    assert run_cli(fake, tmp_path, str(DOCX), "M") == 0
+    caplog.clear()
+    with FakeLLM(lambda body: completion("I cannot do that.")) as broken:
+        assert run_cli(broken, tmp_path, str(other), "M") == 3
+    assert "replaces the different document" not in caplog.text
+    assert "keeping the previous import" in caplog.text
